@@ -1,4 +1,5 @@
 import re
+from http.cookies import CookieError, SimpleCookie
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from jose import JWTError, jwt
@@ -10,7 +11,7 @@ from sqlalchemy import select
 from .config import settings
 from .database import get_db
 from ..models.user import User
-from ..services.manzuma_accounts import ManzumaSession, verify_session
+from ..services.manzuma_accounts import ManzumaOrg, ManzumaSession, verify_session
 from ..services.manzuma_link import resolve_user
 
 bearer_scheme = HTTPBearer()
@@ -178,13 +179,40 @@ async def manzuma_session_or_none(request: Request) -> Optional[ManzumaSession]:
     return await verify_session(cookie=cookie, bearer=None)
 
 
+MANZUMA_BUSINESS_COOKIE = "manzuma_business"
+
+
+def selected_org(
+    organizations: tuple[ManzumaOrg, ...],
+    cookie_header: str | None,
+) -> Optional[ManzumaOrg]:
+    """The business the person chose in Manzuma, if the cookie names one of theirs.
+
+    The cookie is a hint from the browser, never an authorization: a value
+    naming a business outside `organizations` is ignored.
+    """
+    if not cookie_header:
+        return None
+    jar: SimpleCookie = SimpleCookie()
+    try:
+        jar.load(cookie_header)
+    except CookieError:
+        return None
+    chosen = jar.get(MANZUMA_BUSINESS_COOKIE)
+    if chosen is None:
+        return None
+    return next((o for o in organizations if o.id == chosen.value), None)
+
+
 async def manzuma_user_or_none(request: Request, db) -> Optional[User]:
     """The Manzuma identity for this request, or None to try the legacy path."""
     session = await manzuma_session_or_none(request)
     if not session:
         return None
 
-    org = session.organizations[0] if session.organizations else None
+    org = selected_org(session.organizations, request.headers.get("cookie")) or (
+        session.organizations[0] if session.organizations else None
+    )
     return await resolve_user(db, session, org)
 
 
