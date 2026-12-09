@@ -179,7 +179,7 @@ class TestWhatTheApiReturns:
     """The route said "Please try again" for a key that will never be accepted."""
 
     def test_an_auth_failure_becomes_a_distinct_http_error(self):
-        from api.routers.onboarding import http_error_for_ai_failure
+        from api.core.ai_errors import http_error_for_ai_failure
 
         exc = http_error_for_ai_failure(AiProviderError("OpenAI", 401, "Incorrect API key"))
         assert exc.status_code == 502
@@ -187,14 +187,14 @@ class TestWhatTheApiReturns:
         assert "key" in exc.detail.lower()
 
     def test_an_overloaded_provider_still_says_try_again(self):
-        from api.routers.onboarding import http_error_for_ai_failure
+        from api.core.ai_errors import http_error_for_ai_failure
 
         exc = http_error_for_ai_failure(AiProviderError("Anthropic", 529, "overloaded"))
         assert exc.status_code == 503
         assert "again" in exc.detail.lower()
 
     def test_an_unknown_failure_keeps_the_old_message(self):
-        from api.routers.onboarding import http_error_for_ai_failure
+        from api.core.ai_errors import http_error_for_ai_failure
 
         exc = http_error_for_ai_failure(RuntimeError("something odd"))
         assert exc.status_code == 500
