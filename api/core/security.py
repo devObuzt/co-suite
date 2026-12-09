@@ -210,9 +210,12 @@ async def manzuma_user_or_none(request: Request, db) -> Optional[User]:
     if not session:
         return None
 
-    org = selected_org(session.organizations, request.headers.get("cookie")) or (
-        session.organizations[0] if session.organizations else None
-    )
+    # The approval gate reads this org: `resolve_user` hands it to
+    # `approval_for`, which approves a brand-new account only when *this* org
+    # subscribes to cosuite. `selected_org` exists but is deliberately not
+    # wired here — pointing the gate at the chosen business would freeze a
+    # first-time user whose paying business is not the selected one.
+    org = session.organizations[0] if session.organizations else None
     return await resolve_user(db, session, org)
 
 

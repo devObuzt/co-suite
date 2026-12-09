@@ -1,3 +1,11 @@
+"""Which business reaches `resolve_user`, and so the new-account approval gate.
+
+`manzuma_user_or_none` passes the first organization, never the one the
+`manzuma_business` cookie names. `selected_org` is tested on its own in
+tests/test_selected_organization.py; it is deliberately not wired in here,
+because `resolve_user` feeds this org to `approval_for` and a first-time user
+whose paying business is not the selected one would be frozen.
+"""
 import pytest
 from starlette.requests import Request
 
@@ -34,21 +42,17 @@ def resolved(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_the_chosen_business_wins_over_the_first(resolved):
-    resolved["orgs"] = _orgs()
-    await security.manzuma_user_or_none(_request("manzuma_business=o2"), None)
-    assert resolved["org"].id == "o2"
-
-
-@pytest.mark.asyncio
-async def test_no_cookie_still_uses_the_first_business(resolved):
-    resolved["orgs"] = _orgs()
+async def test_a_new_user_resolves_against_the_first_business(resolved):
+    orgs = _orgs()
+    resolved["orgs"] = orgs
     await security.manzuma_user_or_none(_request(None), None)
-    assert resolved["org"].id == "o1"
+    assert resolved["org"] is orgs[0]
 
 
 @pytest.mark.asyncio
-async def test_a_single_business_resolves_as_before(resolved):
-    resolved["orgs"] = _orgs()[:1]
-    await security.manzuma_user_or_none(_request("manzuma_business=o9"), None)
-    assert resolved["org"].id == "o1"
+async def test_the_business_cookie_does_not_move_the_approval_gate(resolved):
+    orgs = _orgs()
+    resolved["orgs"] = orgs
+    await security.manzuma_user_or_none(_request("manzuma_business=o2"), None)
+    assert resolved["org"] is orgs[0]
+    assert resolved["org"] is not orgs[1]
