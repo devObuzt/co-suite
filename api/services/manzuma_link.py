@@ -5,7 +5,7 @@ somebody's business, and those are the branches worth testing without a
 database in the way.
 """
 import re
-from typing import Optional
+from typing import Optional, Sequence
 
 from sqlalchemy import select
 
@@ -29,13 +29,16 @@ def normalize_phone(value: Optional[str]) -> Optional[str]:
     return f"+{digits}" if keep_plus else digits
 
 
-def approval_for(org: Optional[ManzumaOrg]) -> str:
-    """A new person is approved when their business pays for co-Suite.
+def approval_for(organizations: Optional[Sequence[ManzumaOrg]]) -> str:
+    """A new person is approved when ANY of their businesses pays for co-Suite.
 
-    The freeze rule does not change — its input does: a subscription instead of
-    a manual decision.
+    Entitlement belongs to the person, not to one business: it is read across
+    every organization on the session, so which business is selected or listed
+    first never decides it. No organizations (or None) is frozen.
     """
-    return "approved" if org and org.subscribes_to("cosuite") else "frozen"
+    if any(org.subscribes_to("cosuite") for org in organizations or ()):
+        return "approved"
+    return "frozen"
 
 
 def suite_decision(
@@ -55,7 +58,7 @@ def suite_decision(
     return ("create", None)
 
 
-async def resolve_user(db, session: ManzumaSession, org: Optional[ManzumaOrg]) -> User:
+async def resolve_user(db, session: ManzumaSession) -> User:
     """The local row for this Manzuma person, adopting a legacy one if it is theirs.
 
     Order matters: the explicit link first, then email, then phone. Someone who
@@ -105,7 +108,7 @@ async def resolve_user(db, session: ManzumaSession, org: Optional[ManzumaOrg]) -
         phone=normalize_phone(session.phone),
     )
     created.manzuma_user_id = session.user_id
-    created.approval_status = approval_for(org)
+    created.approval_status = approval_for(session.organizations)
     created.is_verified = bool(session.email_verified or session.phone_verified)
     db.add(created)
     await db.commit()
