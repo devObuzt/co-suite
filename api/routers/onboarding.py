@@ -112,6 +112,9 @@ async def extract_brand(
     except Exception as e:
         log.exception("Brand extraction failed")
         err_str = str(e).lower()
+        # A copy of this mapping lives in routers/internal.py as
+        # _http_error_for_extraction_failure. Both should collapse into
+        # core/ai_errors.py when fix/ai-keys-and-pdf-libs lands.
         if "529" in str(e) or "overloaded" in err_str:
             raise HTTPException(status_code=503, detail="The AI service is temporarily busy. Please try again in a few seconds.")
         raise HTTPException(status_code=500, detail="Brand research failed. Please try again.")
