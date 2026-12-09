@@ -23,6 +23,16 @@ def test_a_paying_business_approves_the_person():
     assert approval_for((_org("o1", LIVE),)) == "approved"
 
 
+def test_membership_not_ownership_is_what_the_gate_asks_about():
+    """The owner ruled this deliberately: any paying business approves, whatever the role.
+
+    "Paying" also includes a free trial: ACTIVE_SUBSCRIPTION_STATUSES is
+    ("active", "trialing"), so a business on trial approves too (pre-existing).
+    """
+    member_of_paying = ManzumaOrg("o1", "Theirs", "member", (LIVE,))
+    assert approval_for((member_of_paying,)) == "approved"
+
+
 def test_approval_comes_from_any_business_not_the_first():
     assert approval_for((_org("o1"), _org("o2", LIVE))) == "approved"
 
