@@ -141,3 +141,18 @@ async def test_a_suite_with_no_brand_yet_takes_the_posted_one(monkeypatch):
 
     assert res.status_code == 200
     assert suite.brand == {"tagline": "x"}
+
+
+@pytest.mark.asyncio
+async def test_brand_and_strategy_together_merge_and_commit_once(monkeypatch):
+    suite = _suite()
+    res, db = await _post(
+        suite, monkeypatch,
+        {"organization_id": "o1", "brand": {"tagline": "t"}, "strategy": {"language": "ar"}},
+        headers={"authorization": "Bearer abc"},
+    )
+    assert res.status_code == 200
+    assert suite.brand == {"description": "healthy food", "tagline": "t"}
+    assert suite.strategy["language"] == "ar"
+    assert suite.strategy["marketing_message"] == "eat well"
+    assert db.commits == 1
