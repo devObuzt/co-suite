@@ -6,6 +6,7 @@ from sqlalchemy import select
 from pydantic import BaseModel
 from typing import Optional
 import uuid as _uuid
+from ..core.ai_errors import http_error_for_ai_failure
 from ..core.database import get_db
 from ..core.security import get_current_user
 from ..models.user import User
@@ -111,14 +112,7 @@ async def extract_brand(
         raise
     except Exception as e:
         log.exception("Brand extraction failed")
-        err_str = str(e).lower()
-        # Three call sites carry this same mapping: this one, the strategy
-        # block below, and _http_error_for_extraction_failure in
-        # routers/internal.py. All three collapse into core/ai_errors.py when
-        # fix/ai-keys-and-pdf-libs lands — do not stop after finding two.
-        if "529" in str(e) or "overloaded" in err_str:
-            raise HTTPException(status_code=503, detail="The AI service is temporarily busy. Please try again in a few seconds.")
-        raise HTTPException(status_code=500, detail="Brand research failed. Please try again.")
+        raise http_error_for_ai_failure(e)
 
     brand = merge_submitted_links(dict(brand or {}), urls)
     return {"brand": brand, "research_debug": (brand or {}).get("research_debug")}
@@ -163,14 +157,7 @@ async def generate_strategy_endpoint(
         raise
     except Exception as e:
         log.exception("Strategy generation failed for suite %s", data.suite_id)
-        err_str = str(e).lower()
-        # Three call sites carry this same mapping: this one, the brand
-        # extraction block above, and _http_error_for_extraction_failure in
-        # routers/internal.py. All three collapse into core/ai_errors.py when
-        # fix/ai-keys-and-pdf-libs lands — do not stop after finding two.
-        if "529" in str(e) or "overloaded" in err_str:
-            raise HTTPException(status_code=503, detail="The AI service is temporarily busy. Please try again in a few seconds.")
-        raise HTTPException(status_code=500, detail="Strategy generation failed. Please try again.")
+        raise http_error_for_ai_failure(e)
 
     # MERGE — never replace: the strategy column also holds the generated
     # marketing plan sections; overwriting it would wipe the whole plan.

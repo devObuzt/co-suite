@@ -5,6 +5,7 @@ import httpx
 import pytest
 from fastapi import HTTPException
 
+from api.core.ai_errors import AiProviderError
 from api.core.config import settings
 from api.core.database import get_db
 from api.main import app
@@ -121,6 +122,16 @@ async def test_provider_overload_is_503(monkeypatch):
 
     res, db, _ = await _post(monkeypatch, BODY, _suite(), OK, extractor=boom)
     assert res.status_code == 503
+    assert db.commits == 0
+
+
+@pytest.mark.asyncio
+async def test_rejected_provider_key_is_502(monkeypatch):
+    def boom():
+        raise AiProviderError("openai", 401)
+
+    res, db, _ = await _post(monkeypatch, BODY, _suite(), OK, extractor=boom)
+    assert res.status_code == 502
     assert db.commits == 0
 
 
