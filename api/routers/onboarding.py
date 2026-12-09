@@ -11,6 +11,7 @@ from ..core.security import get_current_user
 from ..models.user import User
 from ..models.suite import Suite, SuiteStatus
 from ..services.brand_ai import extract_brand_from_sources, suggest_brand_identity, suggest_brand_assets
+from ..services.brand_links import merge_submitted_links
 from ..services.media_storage import r2_configured, store_brand_asset
 from ..services.strategy_generator import derive_brand_defaults
 from ..services.strategy_generator import generate_strategy as _generate_strategy
@@ -111,51 +112,16 @@ async def extract_brand(
     except Exception as e:
         log.exception("Brand extraction failed")
         err_str = str(e).lower()
+        # Three call sites carry this same mapping: this one, the strategy
+        # block below, and _http_error_for_extraction_failure in
+        # routers/internal.py. All three collapse into core/ai_errors.py when
+        # fix/ai-keys-and-pdf-libs lands — do not stop after finding two.
         if "529" in str(e) or "overloaded" in err_str:
             raise HTTPException(status_code=503, detail="The AI service is temporarily busy. Please try again in a few seconds.")
         raise HTTPException(status_code=500, detail="Brand research failed. Please try again.")
 
-    brand = _merge_submitted_links(dict(brand or {}), urls)
+    brand = merge_submitted_links(dict(brand or {}), urls)
     return {"brand": brand, "research_debug": (brand or {}).get("research_debug")}
-
-
-def _link_platform(url: str) -> str:
-    lowered = url.casefold()
-    if "instagram.com" in lowered:
-        return "instagram"
-    if "facebook.com" in lowered or "fb.com" in lowered:
-        return "facebook"
-    if "tiktok.com" in lowered:
-        return "tiktok"
-    if "linkedin.com" in lowered:
-        return "linkedin"
-    return "website"
-
-
-def _merge_submitted_links(brand: dict, urls: list[str]) -> dict:
-    """Persist the links the user typed at onboarding — extraction may skip them."""
-    social_links = dict(brand.get("social_links") or {})
-    reference_links = [item for item in (brand.get("reference_links") or []) if isinstance(item, dict)]
-    seen_refs = {str(item.get("url") or "").strip().casefold() for item in reference_links}
-    for url in urls:
-        url = url.strip()
-        if not url:
-            continue
-        platform = _link_platform(url)
-        if platform == "website":
-            if not brand.get("website"):
-                brand["website"] = url
-        elif not social_links.get(platform):
-            social_links[platform] = url
-        marker = url.casefold()
-        if marker not in seen_refs:
-            reference_links.append({"label": platform, "url": url, "source": "onboarding"})
-            seen_refs.add(marker)
-    if not brand.get("website") and social_links.get("website"):
-        brand["website"] = social_links["website"]
-    brand["social_links"] = social_links
-    brand["reference_links"] = reference_links
-    return brand
 
 
 @router.post("/save-brand")
@@ -198,6 +164,10 @@ async def generate_strategy_endpoint(
     except Exception as e:
         log.exception("Strategy generation failed for suite %s", data.suite_id)
         err_str = str(e).lower()
+        # Three call sites carry this same mapping: this one, the brand
+        # extraction block above, and _http_error_for_extraction_failure in
+        # routers/internal.py. All three collapse into core/ai_errors.py when
+        # fix/ai-keys-and-pdf-libs lands — do not stop after finding two.
         if "529" in str(e) or "overloaded" in err_str:
             raise HTTPException(status_code=503, detail="The AI service is temporarily busy. Please try again in a few seconds.")
         raise HTTPException(status_code=500, detail="Strategy generation failed. Please try again.")

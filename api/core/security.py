@@ -10,7 +10,7 @@ from sqlalchemy import select
 from .config import settings
 from .database import get_db
 from ..models.user import User
-from ..services.manzuma_accounts import ManzumaSession, verify_session
+from ..services.manzuma_accounts import ManzumaOrg, ManzumaSession, verify_session
 from ..services.manzuma_link import resolve_user
 
 bearer_scheme = HTTPBearer()
@@ -178,12 +178,43 @@ async def manzuma_session_or_none(request: Request) -> Optional[ManzumaSession]:
     return await verify_session(cookie=cookie, bearer=None)
 
 
+MANZUMA_BUSINESS_COOKIE = "manzuma_business"
+
+
+def selected_org(
+    organizations: tuple[ManzumaOrg, ...],
+    cookie_header: str | None,
+) -> Optional[ManzumaOrg]:
+    """The business the person chose in Manzuma, if the cookie names one of theirs.
+
+    The cookie is a hint from the browser, never an authorization: a value
+    naming a business outside `organizations` is ignored.
+    """
+    if not cookie_header:
+        return None
+    # Scan for the one name we want instead of parsing the whole header: a
+    # stdlib parser stops at the first segment it cannot read, so a malformed
+    # neighbour would hide our cookie and silently fall back to the first
+    # business.
+    for piece in cookie_header.split(";"):
+        name, sep, value = piece.partition("=")
+        if sep and name.strip() == MANZUMA_BUSINESS_COOKIE:
+            chosen = value.strip().strip('"')
+            return next((o for o in organizations if o.id == chosen), None)
+    return None
+
+
 async def manzuma_user_or_none(request: Request, db) -> Optional[User]:
     """The Manzuma identity for this request, or None to try the legacy path."""
     session = await manzuma_session_or_none(request)
     if not session:
         return None
 
+    # The approval gate reads this org: `resolve_user` hands it to
+    # `approval_for`, which approves a brand-new account only when *this* org
+    # subscribes to cosuite. `selected_org` exists but is deliberately not
+    # wired here — pointing the gate at the chosen business would freeze a
+    # first-time user whose paying business is not the selected one.
     org = session.organizations[0] if session.organizations else None
     return await resolve_user(db, session, org)
 

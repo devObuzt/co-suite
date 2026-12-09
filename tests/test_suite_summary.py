@@ -56,5 +56,6 @@ def test_summary_never_leaks_connections_or_tokens():
 def test_summary_carries_no_key_outside_the_contract():
     out = suite_summary(_suite())
 
-    assert set(out) == {"suite", "brand", "audience", "marketing_message", "content_themes"}
+    assert set(out) == {"suite", "brand", "urls", "audience", "marketing_message", "content_themes"}
     assert set(out["audience"]) == {"language", "demographics", "problem", "personas", "keywords"}
+    assert set(out["urls"]) == {"website", "social_links"}  # not reference_links

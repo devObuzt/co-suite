@@ -4,6 +4,11 @@ The `strategy` column is co-Suite's internal blob and changes whenever its
 generators change. This function is the published contract, so a change there
 stays here instead of breaking OneShare — and nothing from `connections` is
 ever part of it.
+
+Contract v2: `urls` was added (the brand's website and social links). Nothing
+was removed or renamed, so a v1 reader is unaffected. The version lives here
+and in OneShare's suite-client, not in the response body. `reference_links`
+is deliberately not published: it is co-Suite's provenance trail.
 """
 from typing import Any
 
@@ -33,6 +38,10 @@ def suite_summary(suite: Suite) -> dict[str, Any]:
             "description": brand.get("description") or "",
             "tagline": brand.get("tagline") or "",
             "services": brand.get("services") or [],
+        },
+        "urls": {
+            "website": brand.get("website") or "",
+            "social_links": brand.get("social_links") or {},
         },
         "audience": {
             "language": demographics.get("language") or strategy.get("language") or "",
