@@ -97,7 +97,9 @@ async def write_brand(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="no_suite")
 
     written = []
-    # Merge, never assign: strategy carries the whole generated marketing plan.
+    # Shallow merge: a block's own top-level keys are replaced, so a caller
+    # must send the complete block — posting strategy.marketing_plan replaces
+    # the whole generated plan, with no undo.
     if body.brand:
         suite.brand = {**(suite.brand or {}), **body.brand}
         written.append("brand")

@@ -131,6 +131,22 @@ async def test_strategy_merges_and_the_marketing_plan_survives(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_posted_marketing_plan_replaces_the_generated_one(monkeypatch):
+    """Accepted behaviour: the merge is shallow, so a block arrives complete."""
+    suite = _suite()
+    res, db = await _post(
+        suite, monkeypatch,
+        {"organization_id": "o1", "strategy": {"marketing_plan": {"pillars": ["b"]}}},
+        headers={"authorization": "Bearer abc"},
+    )
+
+    assert res.status_code == 200
+    assert suite.strategy["marketing_plan"] == {"pillars": ["b"]}
+    assert suite.strategy["marketing_message"] == "eat well"
+    assert db.commits == 1
+
+
+@pytest.mark.asyncio
 async def test_a_suite_with_no_brand_yet_takes_the_posted_one(monkeypatch):
     suite = _suite()
     suite.brand = None
