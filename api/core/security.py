@@ -1,5 +1,4 @@
 import re
-from http.cookies import CookieError, SimpleCookie
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from jose import JWTError, jwt
@@ -193,15 +192,16 @@ def selected_org(
     """
     if not cookie_header:
         return None
-    jar: SimpleCookie = SimpleCookie()
-    try:
-        jar.load(cookie_header)
-    except CookieError:
-        return None
-    chosen = jar.get(MANZUMA_BUSINESS_COOKIE)
-    if chosen is None:
-        return None
-    return next((o for o in organizations if o.id == chosen.value), None)
+    # Scan for the one name we want instead of parsing the whole header: a
+    # stdlib parser stops at the first segment it cannot read, so a malformed
+    # neighbour would hide our cookie and silently fall back to the first
+    # business.
+    for piece in cookie_header.split(";"):
+        name, sep, value = piece.partition("=")
+        if sep and name.strip() == MANZUMA_BUSINESS_COOKIE:
+            chosen = value.strip().strip('"')
+            return next((o for o in organizations if o.id == chosen), None)
+    return None
 
 
 async def manzuma_user_or_none(request: Request, db) -> Optional[User]:
