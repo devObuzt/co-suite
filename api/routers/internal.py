@@ -113,9 +113,14 @@ async def write_brand(
     return {"ok": True}
 
 
+# Fan-out bound inside one call; OneShare's own capability caps lower.
+MAX_URLS = 10
+MAX_URL_LENGTH = 2048
+
+
 class ExtractBrandRequest(BaseModel):
     organization_id: str = Field(..., min_length=1)
-    urls: list[str] = []
+    urls: list[str] = Field(default_factory=list, max_length=MAX_URLS)
     business_name: Optional[str] = None
     user_language: str = "en"
 
@@ -161,6 +166,10 @@ async def extract_brand(
     urls = [u.strip() for u in body.urls if u.strip()]
     if not urls:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="no_urls")
+    if any(len(u) > MAX_URL_LENGTH for u in urls):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="url_too_long")
+    if not all(u.lower().startswith(("http://", "https://")) for u in urls):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="bad_url_scheme")
 
     try:
         brand = await extract_brand_from_sources(

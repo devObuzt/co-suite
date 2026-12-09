@@ -148,3 +148,30 @@ async def test_log_has_module_org_and_count_but_no_payload(monkeypatch, caplog):
     assert "oneshare" in text and "o1" in text
     assert "SECRET-DESCRIPTION" not in text and "SECRET-TAGLINE" not in text
     assert "afkar.com" not in text and "instagram.com" not in text
+
+
+@pytest.mark.asyncio
+async def test_more_than_ten_urls_is_422(monkeypatch):
+    urls = [f"https://site{i}.com" for i in range(11)]
+    res, _, calls = await _post(monkeypatch, {"organization_id": "o1", "urls": urls}, _suite(), OK)
+    assert res.status_code == 422
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_non_http_scheme_is_400(monkeypatch):
+    res, _, calls = await _post(
+        monkeypatch, {"organization_id": "o1", "urls": ["file:///etc/passwd"]}, _suite(), OK
+    )
+    assert res.status_code == 400
+    assert res.json()["detail"] == "bad_url_scheme"
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_url_over_2048_chars_is_400(monkeypatch):
+    url = "https://afkar.com/" + "a" * 3000
+    res, _, calls = await _post(monkeypatch, {"organization_id": "o1", "urls": [url]}, _suite(), OK)
+    assert res.status_code == 400
+    assert res.json()["detail"] == "url_too_long"
+    assert calls == []
