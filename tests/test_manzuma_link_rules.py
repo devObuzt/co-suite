@@ -10,14 +10,37 @@ def test_email_and_phone_normalize_for_matching():
     assert normalize_phone("") is None
 
 
-def test_approval_follows_the_cosuite_subscription():
-    live = ManzumaSub(module="cosuite", plan="pro", status="active")
-    cancelled = ManzumaSub(module="cosuite", plan="pro", status="cancelled")
-    elsewhere = ManzumaSub(module="oneshare", plan="starter", status="active")
+def _org(org_id, *subs):
+    return ManzumaOrg(org_id, org_id, "owner", tuple(subs))
 
-    assert approval_for(ManzumaOrg("o1", "Afkar", "owner", (live,))) == "approved"
-    assert approval_for(ManzumaOrg("o2", "Old", "owner", (cancelled,))) == "frozen"
-    assert approval_for(ManzumaOrg("o3", "Other", "owner", (elsewhere,))) == "frozen"
+
+LIVE = ManzumaSub(module="cosuite", plan="pro", status="active")
+CANCELLED = ManzumaSub(module="cosuite", plan="pro", status="cancelled")
+ELSEWHERE = ManzumaSub(module="oneshare", plan="starter", status="active")
+
+
+def test_a_paying_business_approves_the_person():
+    assert approval_for((_org("o1", LIVE),)) == "approved"
+
+
+def test_approval_comes_from_any_business_not_the_first():
+    assert approval_for((_org("o1"), _org("o2", LIVE))) == "approved"
+
+
+def test_no_paying_business_means_frozen():
+    assert approval_for((_org("o1"), _org("o2"))) == "frozen"
+
+
+def test_another_module_does_not_approve():
+    assert approval_for((_org("o1", ELSEWHERE),)) == "frozen"
+
+
+def test_a_cancelled_cosuite_subscription_does_not_approve():
+    assert approval_for((_org("o1", CANCELLED),)) == "frozen"
+
+
+def test_nothing_to_read_is_frozen_not_an_error():
+    assert approval_for(()) == "frozen"
     assert approval_for(None) == "frozen"
 
 

@@ -50,9 +50,9 @@ async def test_session_branch_resolves_a_user_when_the_flag_is_on(monkeypatch):
         assert cookie == "manzuma.session=abc"
         return SESSION
 
-    async def _resolve(_db, session, org):
+    async def _resolve(_db, session):
         assert session.user_id == "u1"
-        assert org.id == "o1"
+        assert session.organizations[0].id == "o1"
         return user
 
     monkeypatch.setattr(security, "verify_session", _verify)

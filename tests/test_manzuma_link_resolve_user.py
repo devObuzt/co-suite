@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 
 from api.models.user import User
@@ -64,7 +66,7 @@ async def test_returns_the_already_linked_user_without_writing():
     linked.manzuma_user_id = "u1"
     db = FakeDB({"manzuma_user_id": linked})
 
-    user = await resolve_user(db, SESSION, ORG)
+    user = await resolve_user(db, SESSION)
 
     assert user is linked
     assert db.asked == ["manzuma_user_id"]  # no email or phone lookup
@@ -78,7 +80,7 @@ async def test_adopts_a_legacy_user_by_email_and_keeps_its_status():
     legacy.approval_status = "frozen"
     db = FakeDB({"email": legacy})
 
-    user = await resolve_user(db, SESSION, ORG)
+    user = await resolve_user(db, SESSION)
 
     assert user is legacy
     assert user.manzuma_user_id == "u1"
@@ -93,7 +95,7 @@ async def test_adopts_by_phone_when_the_email_does_not_match():
     legacy = User(id="local3", email="other@example.com", hashed_password="x", full_name="Wisam")
     db = FakeDB({"phone": legacy})
 
-    user = await resolve_user(db, SESSION, ORG)
+    user = await resolve_user(db, SESSION)
 
     assert user is legacy
     assert user.manzuma_user_id == "u1"
@@ -104,7 +106,7 @@ async def test_adopts_by_phone_when_the_email_does_not_match():
 async def test_creates_an_approved_user_when_the_business_pays_for_cosuite():
     db = FakeDB({})
 
-    user = await resolve_user(db, SESSION, ORG)
+    user = await resolve_user(db, replace(SESSION, organizations=(ORG,)))
 
     assert user.manzuma_user_id == "u1"
     assert user.email == "w@example.com"
@@ -118,7 +120,7 @@ async def test_a_new_user_without_a_cosuite_subscription_stays_frozen():
     db = FakeDB({})
     no_sub = ManzumaOrg(id="o9", name="Nope", role="owner", subscriptions=())
 
-    user = await resolve_user(db, SESSION, no_sub)
+    user = await resolve_user(db, replace(SESSION, organizations=(no_sub,)))
 
     assert user.approval_status == "frozen"
 
@@ -128,7 +130,7 @@ async def test_an_unverified_email_never_adopts_somebody_elses_account():
     legacy = User(id="local9", email="w@example.com", hashed_password="x", full_name="Wisam")
     db = FakeDB({"email": legacy, "phone": legacy})
 
-    user = await resolve_user(db, UNVERIFIED, ORG)
+    user = await resolve_user(db, UNVERIFIED)
 
     assert user is not legacy                      # the impostor gets their own row
     assert db.asked == ["manzuma_user_id", "email"]  # looked up, never adopted
