@@ -106,7 +106,7 @@ async def test_the_contract_carries_the_brands_links(monkeypatch):
 
     assert body["urls"] == {
         "website": "https://afkar.example",
-        "social": {"instagram": "https://instagram.com/afkar"},
+        "social_links": {"instagram": "https://instagram.com/afkar"},
     }
     assert "x.example" not in str(body)  # reference_links stay co-Suite's own
 
@@ -118,4 +118,4 @@ async def test_a_suite_with_no_brand_has_present_but_empty_urls(monkeypatch):
 
     body = await _get_suite_body(suite, monkeypatch)
 
-    assert body["urls"] == {"website": "", "social": {}}
+    assert body["urls"] == {"website": "", "social_links": {}}

@@ -41,7 +41,7 @@ def suite_summary(suite: Suite) -> dict[str, Any]:
         },
         "urls": {
             "website": brand.get("website") or "",
-            "social": brand.get("social_links") or {},
+            "social_links": brand.get("social_links") or {},
         },
         "audience": {
             "language": demographics.get("language") or strategy.get("language") or "",
