@@ -112,9 +112,10 @@ async def extract_brand(
     except Exception as e:
         log.exception("Brand extraction failed")
         err_str = str(e).lower()
-        # A copy of this mapping lives in routers/internal.py as
-        # _http_error_for_extraction_failure. Both should collapse into
-        # core/ai_errors.py when fix/ai-keys-and-pdf-libs lands.
+        # Three call sites carry this same mapping: this one, the strategy
+        # block below, and _http_error_for_extraction_failure in
+        # routers/internal.py. All three collapse into core/ai_errors.py when
+        # fix/ai-keys-and-pdf-libs lands — do not stop after finding two.
         if "529" in str(e) or "overloaded" in err_str:
             raise HTTPException(status_code=503, detail="The AI service is temporarily busy. Please try again in a few seconds.")
         raise HTTPException(status_code=500, detail="Brand research failed. Please try again.")
@@ -163,6 +164,10 @@ async def generate_strategy_endpoint(
     except Exception as e:
         log.exception("Strategy generation failed for suite %s", data.suite_id)
         err_str = str(e).lower()
+        # Three call sites carry this same mapping: this one, the brand
+        # extraction block above, and _http_error_for_extraction_failure in
+        # routers/internal.py. All three collapse into core/ai_errors.py when
+        # fix/ai-keys-and-pdf-libs lands — do not stop after finding two.
         if "529" in str(e) or "overloaded" in err_str:
             raise HTTPException(status_code=503, detail="The AI service is temporarily busy. Please try again in a few seconds.")
         raise HTTPException(status_code=500, detail="Strategy generation failed. Please try again.")
