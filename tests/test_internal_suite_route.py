@@ -79,3 +79,43 @@ async def test_without_a_module_key_there_is_no_access(monkeypatch):
     assert anonymous.status_code == 401
     assert wrong.status_code == 401
     app.dependency_overrides.clear()
+
+
+async def _get_suite_body(suite, monkeypatch):
+    monkeypatch.setattr(settings, "internal_service_keys", "oneshare:abc")
+    async with _client(suite) as client:
+        res = await client.get(
+            "/internal/v1/suite?organization_id=o1", headers={"authorization": "Bearer abc"}
+        )
+    app.dependency_overrides.clear()
+    assert res.status_code == 200
+    return res.json()
+
+
+@pytest.mark.asyncio
+async def test_the_contract_carries_the_brands_links(monkeypatch):
+    suite = _linked_suite()
+    suite.brand = {
+        **suite.brand,
+        "website": "https://afkar.example",
+        "social_links": {"instagram": "https://instagram.com/afkar"},
+        "reference_links": [{"label": "x", "url": "https://x.example", "source": "ai"}],
+    }
+
+    body = await _get_suite_body(suite, monkeypatch)
+
+    assert body["urls"] == {
+        "website": "https://afkar.example",
+        "social": {"instagram": "https://instagram.com/afkar"},
+    }
+    assert "x.example" not in str(body)  # reference_links stay co-Suite's own
+
+
+@pytest.mark.asyncio
+async def test_a_suite_with_no_brand_has_present_but_empty_urls(monkeypatch):
+    suite = _linked_suite()
+    suite.brand = {}
+
+    body = await _get_suite_body(suite, monkeypatch)
+
+    assert body["urls"] == {"website": "", "social": {}}
