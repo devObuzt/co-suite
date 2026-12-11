@@ -55,7 +55,12 @@ MAX_REDIRECTS = 3
 """سقف القفزات. ثلاثة بتكفي لـwww→apex و http→https ومرّة احتياط."""
 
 MAX_BYTES = 2 * 1024 * 1024
-"""سقف حجم الرد. صفحة بزنس بتوطّى بكتير، والسقف بيمنع ردّاً ما بيخلص."""
+"""سقف حجم الرد، **على المحورين**: اللي نزل على السلك، واللي طلع بعد الفشّ.
+
+صفحة بزنس بتوطّى بكتير. والمحورين لأن واحد ما بيكفي: عدّ المخرج لحاله
+بيخلّي ردّاً مضغوطاً بلا حدّ ينزل طول ما اللي بيطلع منه صغير (الـtimeout
+وحده بيحدّه)، وعدّ السلك لحاله بيخلّي ٢ ميغا مضغوطة تنفشّ لجيجا.
+"""
 
 DEFAULT_TIMEOUT = 15.0
 
@@ -227,6 +232,11 @@ async def safe_get(
             request_headers = {
                 **(headers or {}),
                 "Host": _host_header(host, port, scheme),
+                # **بلا ضغط، وبنفرضها فوق اللي المنادي بعته.** صفحة بتنقرا
+                # لنصّها، فالضغط ما بيشتري إشي هون وبيجيب سطح هجوم كامل:
+                # قنبلة فشّ، وتعدّد طبقات، وسقف بيعدّ شي والسلك بيحمل شي تاني.
+                # وبلاه السقف بيصير صادقاً: اللي عدّيناه هو اللي نزل.
+                "Accept-Encoding": "identity",
             }
             try:
                 async with client.stream(
@@ -248,7 +258,13 @@ async def safe_get(
                     body = bytearray()
                     async for chunk in response.aiter_bytes():
                         body.extend(chunk)
-                        if len(body) > max_bytes:
+                        # المحورين بنفس الحلقة، وتدريجياً مش بالآخر: الوقفة
+                        # التدريجية هي اللي تخلّي الذاكرة محدودة بسقف + قطعة.
+                        # والسلك لأن سيرفر بيقدر يهمل `identity` ويضغط برضو.
+                        if (
+                            len(body) > max_bytes
+                            or response.num_bytes_downloaded > max_bytes
+                        ):
                             raise UnsafeUrl("too_large", f"{host} > {max_bytes}")
                     text = bytes(body).decode(
                         response.charset_encoding or "utf-8", errors="replace"
