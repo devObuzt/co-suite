@@ -33,6 +33,10 @@ from api.core.safe_fetch import (
         "104.20.23.154",
         "2606:4700:10::ac42:93f3",
         "::ffff:8.8.8.8",  # IPv4-mapped public address is still public
+        # Inside 2000::/3, which the v6 rule now requires. Without a row like
+        # this one the requirement could pass by refusing every v6 address.
+        "2606:4700::1111",
+        "2a00:1450:4001:80f::200e",
     ],
 )
 def test_public_addresses_are_reachable(addr):
@@ -78,10 +82,15 @@ def test_cgnat_is_refused_even_though_is_private_says_no(addr):
 
 @pytest.mark.parametrize("addr", ["224.0.0.1", "239.255.255.255", "ff02::1"])
 def test_multicast_is_refused_even_though_is_global_says_yes(addr):
-    """First of the two exceptions `is_global` gets wrong."""
+    """First of the exceptions `is_global` gets wrong.
+
+    The `if ip.version == 4` guard this test used to carry meant the
+    headline assertion was never made for `ff02::1` — the one row where it
+    is least obvious. It holds for v6 too: v6 multicast reports
+    `is_global=True` as well.
+    """
     ip = ipaddress.ip_address(addr)
-    if ip.version == 4:
-        assert ip.is_global is True  # the surprise this test exists for
+    assert ip.is_global is True  # the surprise this test exists for
     assert is_reachable(ip) is False
 
 
@@ -98,6 +107,33 @@ def test_nat64_is_refused_even_though_is_global_says_yes(addr, wraps):
     ip = ipaddress.ip_address(addr)
     assert ip.is_global is True  # the surprise this test exists for
     assert ipaddress.ip_address(wraps).is_global is False
+    assert is_reachable(ip) is False
+
+
+@pytest.mark.parametrize(
+    "addr",
+    [
+        "::7f00:1",  # ::/96 IPv4-compatible — this is 127.0.0.1
+        "::169.254.169.254",  # the same thing spelled out: cloud metadata
+        "::10.0.0.1",
+        "::ffff:0:7f00:1",  # ::ffff:0:0:0/96 IPv4-translated loopback
+        "5f00::1",  # 5f00::/16 SRv6, absent from CPython's private table
+        "5f00:db8:1234::1",
+    ],
+)
+def test_ipv6_ranges_is_global_gets_wrong_are_refused(addr):
+    """The third surprise, and the one that made the module's claim false.
+
+    The module used to argue that allowing only `is_global` "closes every
+    range I forgot". It does not: `is_global` is True for all of these and
+    no IPv4 wrapper is unwrapped from them, so `::7f00:1` — loopback — was
+    allowed on a plain AAAA record, no DNS trickery needed. What refuses
+    them is the added requirement that a v6 address sit inside 2000::/3,
+    the only range IANA allocates global unicast from.
+    """
+    ip = ipaddress.ip_address(addr)
+    assert ip.is_global is True  # the surprise this test exists for
+    assert ip not in ipaddress.ip_network("2000::/3")
     assert is_reachable(ip) is False
 
 
