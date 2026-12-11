@@ -69,6 +69,13 @@ MAX_BYTES = 2 * 1024 * 1024
 
 صفحة بزنس بتوطّى بكتير. والسقف صادق لأنّا ما منفشّ شي أبداً (شوف
 `safe_get`): اللي عدّيناه هو اللي نزل على السلك.
+
+**وعند السقف منقصّ، ما منزتّ.** قبل هيك كان الرد كلّه بينرمى بـ`too_large`،
+وهاد كان الانحدار السلوكي الوحيد بهالفرع: `www.cloudflare.com` مقيس
+1.36 ميغا بلا ضغط — ٦٨٪ من السقف — فصفحة تسويق فيها SVG مدموج بتعدّيه وبترجع
+صفر، وعلى `main` (اللي كانت تقبل الضغط) كانت بتزبط. والمستهلك بيرمي النصّ
+لنموذج، والميغتين الأوّلتان نصّ تمام. فالوقفة ضلّت وقفة صارمة عند السقف —
+الذاكرة محدودة متل قبل — بس اللي وصل بيرجع، معلّم `truncated`.
 """
 
 DEFAULT_TIMEOUT = 15.0
@@ -179,6 +186,8 @@ class Fetched:
     status_code: int
     text: str
     url: str
+    truncated: bool = False
+    """وصل للسقف وفي بعده. مين بيستعمله لازم يلوّغه — الصفحة ناقصة."""
 
     def json(self) -> object:
         return json.loads(self.text)
@@ -425,6 +434,7 @@ async def _fetch(
                         raise UnsafeUrl("bad_encoding", f"{host}: {encoding}")
 
                     body = bytearray()
+                    truncated = False
                     # والرفض فوق هو اللي بيخلّي هالعدّ صادقاً: httpx بتختار
                     # الفاشّ من هيدر `Content-Encoding`، فبلا ترميز ما في
                     # فاشّ ممكن يشتغل — واللي بتطلعه `aiter_bytes` هون هو
@@ -432,13 +442,20 @@ async def _fetch(
                     async for chunk in response.aiter_bytes():
                         body.extend(chunk)
                         if len(body) > max_bytes:
-                            raise UnsafeUrl("too_large", f"{host} > {max_bytes}")
+                            # قصّ ووقوف، مش رفض — شوف `MAX_BYTES`. والقراءة
+                            # بتوقف هون فالذاكرة ما بتزيد عن السقف + قطعة.
+                            del body[max_bytes:]
+                            truncated = True
+                            log.warning(
+                                "[safe_fetch] %s truncated at %d bytes", host, max_bytes
+                            )
+                            break
                     # `bytearray.decode` مباشرة: `bytes(body)` كان نسخة كاملة
                     # زايدة — ميغتين لكل جلب متوازي عند السقف.
                     text = body.decode(
                         response.charset_encoding or "utf-8", errors="replace"
                     )
-                    return Fetched(response.status_code, text, current)
+                    return Fetched(response.status_code, text, current, truncated)
             except UnsafeUrl:
                 raise
             except httpx.HTTPError as err:

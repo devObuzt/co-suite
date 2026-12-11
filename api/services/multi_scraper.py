@@ -32,6 +32,19 @@ except ImportError:  # observability module not shipped yet — degrade to a no-
 
 log = logging.getLogger(__name__)
 
+
+def _note_truncation(kind: str, url: str, resp) -> None:
+    """صفحة وصلت للسقف وانقصّت — بتنلوّغ.
+
+    `safe_get` ما بيزتّ الرد عند السقف، بيرجّع أول ميغتين ومعلّم `truncated`
+    (صفحة تسويق فيها SVG مدموج بتعدّي السقف، وزتّها كان بيرجّع صفر). بس
+    «انقصّت» بتفسّر استخراجاً ناقصاً بعدين، فلازم تكون باللوغ لا بالصمت.
+    المضيف وبس: الرابط بييجي من برّا وممكن يحمل توكن بالـquery.
+    """
+    if getattr(resp, "truncated", False):
+        log.warning("%s page truncated at the fetch cap: %s", kind, urlparse(url).netloc)
+
+
 BROWSER_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -84,6 +97,7 @@ async def scrape_website(url: str) -> dict:
             resp = await safe_get(url, headers=BROWSER_HEADERS, timeout=15)
             html = resp.text
             call.note(status_code=resp.status_code)
+        _note_truncation("website", url, resp)
     except UnsafeUrl as e:
         # كود مغلق، مش نصّ الاستثناء: الرد بيرجع للمنادي ومن هونيك للنموذج،
         # ونصّ خطأ الشبكة بيصير أوراكل بيقول شو في جوّا.
@@ -368,6 +382,7 @@ async def scrape_instagram(url: str) -> dict:
         async with external_call("scraper", "fetch_social_profile", platform="instagram", host="i.instagram.com") as call:
             resp = await safe_get(api_url, headers=IG_HEADERS, timeout=15)
             call.note(status_code=resp.status_code)
+            _note_truncation("instagram api", api_url, resp)
             if resp.status_code != 200:
                 call.fail(f"HTTP {resp.status_code}")
 
@@ -433,6 +448,7 @@ async def scrape_instagram(url: str) -> dict:
                 f"https://www.instagram.com/{handle}/", headers=BROWSER_HEADERS, timeout=12
             )
             call.note(status_code=resp.status_code)
+        _note_truncation("instagram", url, resp)
         html = resp.text
         soup = BeautifulSoup(html, "html.parser")
         result["og_title"] = _meta(soup, "og:title")
@@ -595,6 +611,7 @@ async def scrape_facebook(url: str) -> dict:
             resp = await safe_get(url, headers=BROWSER_HEADERS, timeout=12)
             html = resp.text
             call.note(status_code=resp.status_code)
+        _note_truncation("facebook", url, resp)
         soup = BeautifulSoup(html, "html.parser")
         result["og_title"] = _meta(soup, "og:title")
         result["og_description"] = _meta(soup, "og:description")
@@ -617,6 +634,7 @@ async def scrape_linkedin(url: str) -> dict:
             resp = await safe_get(url, headers=BROWSER_HEADERS, timeout=12)
             html = resp.text
             call.note(status_code=resp.status_code)
+        _note_truncation("linkedin", url, resp)
         soup = BeautifulSoup(html, "html.parser")
         result["og_title"] = _meta(soup, "og:title")
         result["og_description"] = _meta(soup, "og:description")
@@ -793,6 +811,15 @@ async def search_market_content(keyword: str, location: str, strategy: dict) -> 
 
 
 # ── Main aggregator ────────────────────────────────────────────────────────────
+
+# حدود الفان-آوت لنداء واحد، **ومحلّهن هون** مش بكل باب: كل رابط هون بيصير
+# جلباً خارجياً، فمين بيحدّد العدد هو اللي بيفتح الاتصالات. الباب الداخلي
+# (`internal.py`) كان مسقّفاً والباب الموثّق (`onboarding.py`) كان مفتوحاً —
+# `urls: list[str] = []` بلا `max_length` وبلا سقف طول، وبينروح لـ
+# `asyncio.gather` بلا عدّ. ثابت واحد بيستعملوه الاتنان بيخلّيهن ما يفترقوا.
+MAX_URLS = 10
+MAX_URL_LENGTH = 2048
+
 
 async def gather_all_sources(
     urls: list[str],

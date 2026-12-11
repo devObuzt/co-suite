@@ -480,14 +480,22 @@ async def test_a_redirect_with_two_locations_is_refused(monkeypatch):
 # ── the rest of the belt ───────────────────────────────────────────────────
 
 
-async def test_an_oversized_body_is_refused(monkeypatch):
+async def test_an_oversized_body_is_truncated_at_the_cap_not_discarded(monkeypatch):
+    """The cap keeps the first `max_bytes` instead of throwing the page away.
+
+    Discarding was a real behaviour regression: `www.cloudflare.com` is
+    1.36 MB identity-encoded, 68% of the 2 MB cap, so one marketing page
+    with an inlined SVG crossed it and yielded nothing. The consumer feeds
+    the text to an LLM, for which the first 2 MB is perfectly usable.
+    """
     _fake_dns(monkeypatch, "93.184.216.34")
     transport, _ = _recording_transport([httpx.Response(200, content=b"x" * 5000)])
 
-    with pytest.raises(UnsafeUrl) as err:
-        await safe_get("https://afkar.example/", max_bytes=1000, transport=transport)
+    out = await safe_get("https://afkar.example/", max_bytes=1000, transport=transport)
 
-    assert err.value.code == "too_large"
+    assert out.status_code == 200
+    assert len(out.text) == 1000  # the hard stop is still hard
+    assert out.truncated is True
 
 
 async def test_a_body_at_the_cap_still_comes_back(monkeypatch):
@@ -497,6 +505,10 @@ async def test_a_body_at_the_cap_still_comes_back(monkeypatch):
     out = await safe_get("https://afkar.example/", max_bytes=1000, transport=transport)
 
     assert len(out.text) == 1000
+    # Exactly at the cap with nothing behind it is a whole page, not a
+    # truncated one — the flag tells the caller the page is incomplete, so
+    # it has to be wrong here or it means nothing.
+    assert out.truncated is False
 
 
 async def test_a_transport_error_becomes_a_code_not_a_message(monkeypatch):
@@ -670,12 +682,12 @@ def _sized_server(payload: bytes):
     return server.server_address[1], stop
 
 
-async def test_an_oversized_body_is_refused_over_a_real_socket(monkeypatch):
+async def test_an_oversized_body_is_cut_at_the_cap_over_a_real_socket(monkeypatch):
     """The cap on the bytes that actually arrive.
 
-    Over a real connection, not a mock transport — `aiter_raw` and the
-    counting are the thing under test, and a mock transport hands the body
-    over without a wire to count.
+    Over a real connection, not a mock transport — the streaming read and
+    the counting are the thing under test, and a mock transport hands the
+    body over without a wire to count.
 
     The address rule refuses loopback, correctly, which is what makes a
     local test server unreachable. That one guard is lifted here to test
@@ -686,9 +698,9 @@ async def test_an_oversized_body_is_refused_over_a_real_socket(monkeypatch):
     port, stop = _sized_server(b"x" * 50_000)
     try:
         monkeypatch.setattr(safe_fetch_module, "is_reachable", lambda ip: True)
-        with pytest.raises(UnsafeUrl) as err:
-            await safe_get(f"http://127.0.0.1:{port}/", max_bytes=10_000)
-        assert err.value.code == "too_large"
+        out = await safe_get(f"http://127.0.0.1:{port}/", max_bytes=10_000)
+        assert out.truncated is True
+        assert len(out.text) == 10_000
     finally:
         stop()
 
@@ -707,6 +719,7 @@ async def test_the_same_body_under_the_cap_comes_back_over_a_real_socket(monkeyp
         out = await safe_get(f"http://127.0.0.1:{port}/", max_bytes=1_000_000)
         assert out.status_code == 200
         assert len(out.text) == 50_000
+        assert out.truncated is False
     finally:
         stop()
 

@@ -1,6 +1,7 @@
 from bs4 import BeautifulSoup
 
 from api.services.brand_ai import _apply_source_fallbacks
+from api.services import multi_scraper
 from api.services.multi_scraper import (
     _extract_catalog_candidates,
     _extract_heading_candidates,
@@ -74,3 +75,37 @@ def test_source_fallback_places_store_candidates_in_products():
     assert "services" not in result
     assert "products_from_source_candidates" in result["research_debug"]["fallbacks_applied"]
     assert result["research_debug"]["final_output"]["products_count"] == 3
+
+
+def test_a_truncated_page_is_logged_by_host(caplog):
+    """`safe_get` keeps the first 2 MB instead of discarding the page.
+
+    Nothing in the extracted brand says the page was cut short, so the one
+    place that can explain a thin result later is the log — and it carries
+    the host, never the URL, which a stranger supplied and which can hold a
+    token in its query string.
+    """
+    import logging
+
+    from api.core.safe_fetch import Fetched
+
+    resp = Fetched(200, "x" * 10, "https://afkar.example/p?session=SECRET", True)
+    with caplog.at_level(logging.WARNING, logger=multi_scraper.log.name):
+        multi_scraper._note_truncation("website", resp.url, resp)
+
+    logged = " ".join(r.getMessage() for r in caplog.records)
+    assert "truncated" in logged
+    assert "afkar.example" in logged
+    assert "SECRET" not in logged
+
+
+def test_a_whole_page_is_not_logged_as_truncated(caplog):
+    import logging
+
+    from api.core.safe_fetch import Fetched
+
+    resp = Fetched(200, "x" * 10, "https://afkar.example/p")
+    with caplog.at_level(logging.WARNING, logger=multi_scraper.log.name):
+        multi_scraper._note_truncation("website", resp.url, resp)
+
+    assert caplog.records == []

@@ -3,7 +3,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException, File, UploadFile, Form
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional
 import uuid as _uuid
 from ..core.ai_errors import http_error_for_ai_failure
@@ -14,6 +14,7 @@ from ..models.suite import Suite, SuiteStatus
 from ..services.brand_ai import extract_brand_from_sources, suggest_brand_identity, suggest_brand_assets
 from ..services.brand_links import merge_submitted_links
 from ..services.media_storage import r2_configured, store_brand_asset
+from ..services.multi_scraper import MAX_URL_LENGTH, MAX_URLS
 from ..services.strategy_generator import derive_brand_defaults
 from ..services.strategy_generator import generate_strategy as _generate_strategy
 from ..services.funnel_guard import block_funnel_regeneration, enforce_funnel_call_limit
@@ -26,7 +27,11 @@ router = APIRouter(prefix="/onboarding", tags=["onboarding"])
 
 class ExtractBrandRequest(BaseModel):
     suite_id: str
-    urls: list[str] = []           # multiple links — website, IG, FB, TikTok, etc.
+    # نفس سقوف `internal.py` بالثابت نفسه: هاد الباب كان بلا `max_length`
+    # وبلا سقف طول، وكل رابط فيه بيصير جلباً خارجياً بـ`asyncio.gather` بلا
+    # عدّ. وإنّ المنادي موثّق ما بيغيّر السقف — الروابط هي اللي بتفتح
+    # الاتصالات، مش هو.
+    urls: list[str] = Field(default_factory=list, max_length=MAX_URLS)
     business_name: Optional[str] = None
     industry: Optional[str] = None
     description: Optional[str] = None
@@ -86,6 +91,10 @@ async def extract_brand(
 
     # Filter empty strings
     urls = [u.strip() for u in data.urls if u.strip()]
+    # سقف طول الرابط متل `internal.py`: رابط بميغا ما بينفع يكون صفحة بزنس،
+    # وبينحمل بالذاكرة وبينروح لـ`urlparse` وللّوغ قبل ما ينرفض.
+    if any(len(u) > MAX_URL_LENGTH for u in urls):
+        raise HTTPException(status_code=400, detail="url_too_long")
 
     try:
         if urls:
