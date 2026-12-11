@@ -590,12 +590,14 @@ async def test_it_declines_compression_overriding_the_caller(monkeypatch):
 async def test_a_compressed_response_is_refused_outright(monkeypatch):
     """We asked for `identity`. A compressed answer is refused, not decoded.
 
-    This is what makes the cap unconditional instead of a ratio argument:
-    `aiter_bytes` decompresses *before* the counting happens, so one 64 KB
-    raw chunk can land tens of megabytes in memory and only then trip the
-    limit — times five, since the scraper gathers URLs concurrently. Never
-    running a decompressor on bytes we did not ask for removes the whole
-    question. 1 MB of zeros below compresses to about a kilobyte.
+    This pins the **refusal** and nothing more. It cannot pin the ordering
+    the refusal exists for: `httpx.Response(..., content=payload)` calls
+    `read()` in `__init__`, so with `content-encoding: gzip` set the
+    fixture decompresses the payload before `safe_get` is ever called —
+    measured, `len(response.content)` is 1048576 from a 1051-byte payload,
+    and `_content` is already populated, which `aiter_bytes()` then
+    short-circuits to. The bomb has gone off in the test process either
+    way. For the ordering, see the real-socket test below.
     """
     import gzip
 
@@ -610,6 +612,90 @@ async def test_a_compressed_response_is_refused_outright(monkeypatch):
         await safe_get("https://afkar.example/", max_bytes=10_000, transport=transport)
 
     assert err.value.code == "bad_encoding"
+
+
+def _gzip_bomb(size: int) -> bytes:
+    """`size` zero bytes, gzipped, without ever holding `size` in memory."""
+    import zlib
+
+    compressor = zlib.compressobj(9, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
+    megabyte = b"\0" * (1024 * 1024)
+    out = [compressor.compress(megabyte) for _ in range(size // len(megabyte))]
+    out.append(compressor.flush())
+    return b"".join(out)
+
+
+def _encoded_server(payload: bytes, encoding: str):
+    """A real socket serving `payload` under `Content-Encoding`. (port, stop)."""
+    import threading as _threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Encoding", encoding)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            try:
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    _threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def stop():
+        server.shutdown()
+        server.server_close()
+
+    return server.server_address[1], stop
+
+
+async def test_a_gzip_bomb_is_refused_before_a_byte_is_decompressed(monkeypatch):
+    """The ordering, over a wire, with the decompressor still able to run.
+
+    This is the test the claim needs. The mock-transport tests above prove
+    the refusal but cannot prove it happens *first*, because the fixture
+    decompresses for them. Here httpx holds a live gzip decoder and a
+    60 MB bomb is on the socket; the header check runs before the body is
+    streamed, so the decoder never gets a chunk.
+
+    `tracemalloc` is the evidence: 60 MB cannot be decompressed inside a
+    few MB of peak. Without the header check, one 64 KB raw read of
+    gzipped zeros expands to tens of megabytes in a single
+    `decompressobj.decompress` call — before the size cap gets a look at
+    it, and times however many URLs are being gathered concurrently.
+    """
+    import tracemalloc
+
+    import api.core.safe_fetch as safe_fetch_module
+
+    bomb = _gzip_bomb(60 * 1024 * 1024)
+    assert len(bomb) < 100_000  # 60 MB claiming to be 60 KB
+    port, stop = _encoded_server(bomb, "gzip")
+    tracemalloc.start()
+    try:
+        monkeypatch.setattr(safe_fetch_module, "is_reachable", lambda ip: True)
+        tracemalloc.reset_peak()
+        refusal = None
+        try:
+            await safe_get(f"http://127.0.0.1:{port}/", max_bytes=10_000)
+        except UnsafeUrl as exc:
+            refusal = exc
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+        stop()
+
+    # The memory assertion comes first on purpose: it is the claim. Catching
+    # the refusal by hand rather than with `pytest.raises` is what lets the
+    # peak be measured even when nothing was refused.
+    assert peak < 8 * 1024 * 1024, f"peaked at {peak / 1e6:.1f} MB — it decompressed"
+    assert refusal is not None and refusal.code == "bad_encoding"
 
 
 def _encoded_cases():
@@ -633,6 +719,13 @@ def _encoded_cases():
 async def test_any_encoding_is_refused_including_stacked_and_unknown(
     monkeypatch, encoding, payload
 ):
+    """Which codings are refused — not when the refusal happens.
+
+    Same fixture caveat as above: these bodies are decoded inside
+    `httpx.Response.__init__`. What they do pin is that the check reads the
+    header and never asks what the coding means, so a stacked or invented
+    coding is refused like any other.
+    """
     _fake_dns(monkeypatch, "93.184.216.34")
     transport, _ = _recording_transport(
         [httpx.Response(200, headers={"content-encoding": encoding}, content=payload)]
@@ -832,3 +925,28 @@ async def test_a_fetch_inside_the_budget_is_untouched(monkeypatch):
         assert out.text == "xxx"
     finally:
         stop()
+
+
+# ── the pin over real TLS ──────────────────────────────────────────────────
+
+
+@pytest.mark.network
+async def test_a_real_https_site_is_fetched_over_verified_tls():
+    """The pin plus `sni_hostname` yields a *verified* TLS session.
+
+    Nothing else covers this. The constructor kwarg is asserted by a spy
+    and the end-to-end real-socket tests are plain HTTP, so the single most
+    refactor-fragile part of the design — connecting to a bare IP while the
+    hostname travels in `Host` and in `extensions={"sni_hostname": ...}` —
+    had no test, while the module docstring claims it as checked.
+
+    A 200 here *is* the verification result: `verify=True` and the URL
+    carries an IP literal, so without the SNI extension the handshake
+    fails the hostname check and this comes back as `fetch_failed`.
+
+    One request, and deselectable: `-m "not network"`.
+    """
+    out = await safe_get("https://example.com/", timeout=20.0)
+
+    assert out.status_code == 200
+    assert "example" in out.text.lower()
