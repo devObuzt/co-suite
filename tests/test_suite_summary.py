@@ -61,11 +61,13 @@ def test_summary_carries_no_key_outside_the_contract():
     assert set(out["urls"]) == {"website", "social_links"}  # not reference_links
 
 
-def test_an_audience_oneshare_saved_comes_back_in_the_contract():
-    """OneShare writes `strategy["target_audience"]`; the contract reads
-    `marketing_plan.audience`. Without the fallback a saved audience never
-    returns and the agent asks for it again every conversation."""
-    suite = _suite(strategy={"target_audience": "small cafe owners in Amman"})
+def test_an_audience_saved_on_the_brand_comes_back_in_the_contract():
+    """The canonical home. The contract's audience block is built from the
+    generated `marketing_plan.audience`, so without this fallback a stored
+    audience never returns and the agent asks for it every conversation.
+
+    `strategy={}` clears the generated plan — the fallback is for the gap."""
+    suite = _suite(brand={"target_audience": "small cafe owners in Amman"}, strategy={})
 
     out = suite_summary(suite)
 
@@ -74,9 +76,26 @@ def test_an_audience_oneshare_saved_comes_back_in_the_contract():
     assert set(out["audience"]) == {"language", "demographics", "problem", "personas", "keywords"}
 
 
+def test_an_audience_saved_on_the_strategy_also_comes_back():
+    """Read as well, so this module does not depend on which key OneShare
+    writes — the two repos land on their own schedules."""
+    suite = _suite(strategy={"target_audience": "small cafe owners in Amman"})
+
+    assert suite_summary(suite)["audience"]["problem"] == "small cafe owners in Amman"
+
+
+def test_the_brand_wins_when_both_homes_are_set():
+    """Order matters: the brand key is the one the rest of co-Suite reads."""
+    suite = _suite(
+        brand={"target_audience": "specialty coffee drinkers"},
+        strategy={"target_audience": "small cafe owners in Amman"},
+    )
+
+    assert suite_summary(suite)["audience"]["problem"] == "specialty coffee drinkers"
+
+
 def test_a_generated_plan_wins_over_the_saved_audience():
     """The fallback fills a gap, it does not override co-Suite's own generator."""
-    suite = _suite()
-    suite.strategy["target_audience"] = "small cafe owners in Amman"
+    suite = _suite(brand={"target_audience": "small cafe owners in Amman"})
 
     assert suite_summary(suite)["audience"]["problem"] == "no time to cook"
