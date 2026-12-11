@@ -85,8 +85,14 @@ DEFAULT_TIMEOUT = 15.0
 اللي بياخده.
 """
 
-_DNS_WORKERS = 4
-"""خيوط الحلّ. قليلة عن قصد — شوف `_dns_executor`."""
+_DNS_WORKERS = 14
+"""خيوط الحلّ: فوق فان-آوت الطلب الواحد وتحت العشرين الافتراضية.
+
+`internal.py` بيسقّف بعشر روابط بالطلب الواحد وكلهن بينجلبوا بالتوازي، فبركة
+بأربعة كانت بتسلسل حلّ طلب **شرعي** أربعة أربعة — عقدة إنتاجية على المسار
+السليم، مش بس تحت الهجوم. وأربعتاش بتغطّي العشرة وبتضلّ معزولة تماماً عن
+بركة الـAI (شوف `dns_executor`).
+"""
 
 _dns_executor: ThreadPoolExecutor | None = None
 _dns_executor_lock = threading.Lock()
@@ -102,7 +108,15 @@ def dns_executor() -> ThreadPoolExecutor:
 
     وهاد كان **انحداراً جابه هالفرع**: قبله httpx كانت بتحلّ عبر محدّد خيوط
     anyio الخاص، فما كان في وصل بين الاتنين. البركة المحدودة هون بترجّع الوصل
-    لصفر: سكرابر بيتعلّق بيجوّع سكرابر، وبس.
+    لصفر: سكرابر بيتعلّق بيجوّع سكرابر، وبس. وهاد هو المكسب كلّه — عدم تناظر
+    مقصود: تعلّق حلّ السكرابر بيوطّي السكرابر، وتعلّق مسار الـAI بيوطّي كل شي.
+
+    **وخانة محجوزة ممكن تعيش أطول من ميزانية الوقت.** `socket.getaddrinfo`
+    بخيط ما بتنلغى، فلمّا ميزانية `safe_get` تخلص الطلب بيرجع والخيط بيضلّ
+    ماشي لحتّى محلّل النظام نفسه يستسلم — بتوقيته هو، مش بتوقيتنا. محلّل
+    غير متزامن (aiodns) بيحلّ هاد بس بيجيب تبعية جديدة، فهو مؤجّل عن قصد؛
+    والجواب الكامل أصلاً هو العزل الشبكي المذكور بأول الملف. والمعزول هون:
+    الخانات اللي بتتعلّق خانات السكرابر.
     """
     global _dns_executor
     if _dns_executor is None:
@@ -281,6 +295,19 @@ def _pin(url: str, ip: str, port: int, scheme: str) -> str:
     return urlunparse(parsed._replace(netloc=netloc))
 
 
+def _host_for_log(url: str) -> str:
+    """المضيف وبس من رابط — للّوغ ولـ`detail`.
+
+    كل سطور اللوغ بهالملف بتحمل المضيف مش الرابط، وهاد مقصود: الرابط بييجي
+    من برّا وممكن يحمل توكن أو إيميل بالـquery، ومحلّ هالاشي ولا لوغ. ولو
+    الرابط ما بينفك، منرجّع `?` — سطر لوغ ما بيصحّ يرمي.
+    """
+    try:
+        return urlparse(url).hostname or "?"
+    except ValueError:
+        return "?"
+
+
 def _host_header(host: str, port: int, scheme: str) -> str:
     literal = f"[{host}]" if ":" in host else host
     return literal if port == _DEFAULT_PORTS[scheme] else f"{literal}:{port}"
@@ -312,9 +339,9 @@ async def safe_get(
                 transport=transport,
             )
     except TimeoutError as err:
-        # المضيف باللوغ: المنادي بياخد الكود وبس.
-        log.warning("[safe_fetch] %s ran out of its %.1fs budget", url, timeout)
-        raise UnsafeUrl("timeout", f"{url} > {timeout}s") from err
+        host = _host_for_log(url)
+        log.warning("[safe_fetch] %s ran out of its %.1fs budget", host, timeout)
+        raise UnsafeUrl("timeout", f"{host} > {timeout}s") from err
 
 
 async def _fetch(
@@ -418,4 +445,5 @@ async def _fetch(
                 log.warning("[safe_fetch] %s failed: %s", host, err)
                 raise UnsafeUrl("fetch_failed", f"{host}: {err}") from err
 
-    raise UnsafeUrl("too_many_redirects", url)
+    # المضيف وبس، متل كل سطر تاني: `detail` بينلوغ، والرابط ممكن يحمل توكن.
+    raise UnsafeUrl("too_many_redirects", _host_for_log(url))

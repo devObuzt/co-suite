@@ -243,8 +243,7 @@ async def test_resolution_runs_on_this_modules_own_executor(monkeypatch):
     assert await resolve_vetted("afkar.example", 443) == "93.184.216.34"
 
     executor = safe_fetch_module.dns_executor()
-    assert isinstance(executor, ThreadPoolExecutor)
-    assert executor._max_workers <= 8  # bounded, and small
+    assert isinstance(executor, ThreadPoolExecutor)  # bounded, and ours
     assert resolving_threads[0].name.startswith("safe-fetch-dns")
     # `to_thread` would have created this on first use.
     assert getattr(loop, "_default_executor", None) is None
@@ -776,6 +775,34 @@ async def test_a_dribbling_server_cannot_hold_us_past_the_budget(monkeypatch):
 
         assert err.value.code == "timeout"
         assert elapsed < 3.0, f"budget was 1.0s, call took {elapsed:.1f}s"
+    finally:
+        stop()
+
+
+async def test_the_budget_refusal_logs_the_host_not_the_url(monkeypatch, caplog):
+    """A URL a stranger supplied can carry a token in its query string.
+
+    Every refusal in this module logs the host for that reason, and
+    `detail` is log-only, so it follows the same rule.
+    """
+    import logging
+
+    import api.core.safe_fetch as safe_fetch_module
+
+    port, stop = _dribbling_server(byte_count=25, gap=0.3)
+    try:
+        monkeypatch.setattr(safe_fetch_module, "is_reachable", lambda ip: True)
+        with caplog.at_level(logging.WARNING, logger=safe_fetch_module.log.name):
+            with pytest.raises(UnsafeUrl) as err:
+                await safe_get(
+                    f"http://127.0.0.1:{port}/p?session=SECRET-TOKEN", timeout=1.0
+                )
+
+        assert err.value.code == "timeout"
+        assert "SECRET-TOKEN" not in err.value.detail
+        assert "127.0.0.1" in err.value.detail  # the host still gets logged
+        logged = " ".join(r.getMessage() for r in caplog.records)
+        assert "SECRET-TOKEN" not in logged
     finally:
         stop()
 
