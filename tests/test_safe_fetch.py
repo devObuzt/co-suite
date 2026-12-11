@@ -432,12 +432,15 @@ async def test_it_declines_compression_overriding_the_caller(monkeypatch):
     assert seen[0].headers["accept-encoding"] == "identity"
 
 
-async def test_a_decompression_bomb_is_refused(monkeypatch):
-    """A server that ignores `identity` and gzips anyway still cannot win.
+async def test_a_compressed_response_is_refused_outright(monkeypatch):
+    """We asked for `identity`. A compressed answer is refused, not decoded.
 
-    1 MB of zeros compresses to about a kilobyte. The cap is checked inside
-    the loop, so the abort happens after one chunk past the limit — the
-    memory never holds the full expansion.
+    This is what makes the cap unconditional instead of a ratio argument:
+    `aiter_bytes` decompresses *before* the counting happens, so one 64 KB
+    raw chunk can land tens of megabytes in memory and only then trip the
+    limit — times five, since the scraper gathers URLs concurrently. Never
+    running a decompressor on bytes we did not ask for removes the whole
+    question. 1 MB of zeros below compresses to about a kilobyte.
     """
     import gzip
 
@@ -451,11 +454,55 @@ async def test_a_decompression_bomb_is_refused(monkeypatch):
     with pytest.raises(UnsafeUrl) as err:
         await safe_get("https://afkar.example/", max_bytes=10_000, transport=transport)
 
-    assert err.value.code == "too_large"
+    assert err.value.code == "bad_encoding"
 
 
-def _gzip_server(payload: bytes):
-    """A real socket serving a gzip body. Returns (port, shutdown)."""
+def _encoded_cases():
+    """Real payloads: `httpx.Response` decodes eagerly when the header is set,
+    so an invalid body fails in the fixture rather than in the code."""
+    import gzip
+    import zlib
+
+    body = b"<html>hello</html>"
+    return [
+        ("gzip", gzip.compress(body)),
+        ("deflate", zlib.compress(body)),
+        ("gzip, gzip", gzip.compress(gzip.compress(body))),
+        # No codec exists for this one, which is the point: the refusal reads
+        # the header and never asks what the coding is.
+        ("x-made-up", body),
+    ]
+
+
+@pytest.mark.parametrize("encoding,payload", _encoded_cases())
+async def test_any_encoding_is_refused_including_stacked_and_unknown(
+    monkeypatch, encoding, payload
+):
+    _fake_dns(monkeypatch, "93.184.216.34")
+    transport, _ = _recording_transport(
+        [httpx.Response(200, headers={"content-encoding": encoding}, content=payload)]
+    )
+
+    with pytest.raises(UnsafeUrl) as err:
+        await safe_get("https://afkar.example/", transport=transport)
+
+    assert err.value.code == "bad_encoding"
+
+
+async def test_an_explicit_identity_header_is_fine(monkeypatch):
+    """`identity` is what we asked for, so saying it out loud is not an error."""
+    _fake_dns(monkeypatch, "93.184.216.34")
+    transport, _ = _recording_transport(
+        [httpx.Response(200, headers={"content-encoding": "identity"}, text="ok")]
+    )
+
+    out = await safe_get("https://afkar.example/", transport=transport)
+
+    assert out.text == "ok"
+
+
+def _sized_server(payload: bytes):
+    """A real socket serving `payload` with no encoding. Returns (port, stop)."""
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -463,7 +510,6 @@ def _gzip_server(payload: bytes):
         def do_GET(self):
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
-            self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
@@ -474,48 +520,34 @@ def _gzip_server(payload: bytes):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
-    def shutdown():
+    def stop():
         server.shutdown()
         server.server_close()
 
-    return server.server_address[1], shutdown
+    return server.server_address[1], stop
 
 
-async def test_wire_bytes_are_capped_even_when_the_output_is_small(monkeypatch):
-    """The other axis: a big download that yields little.
+async def test_an_oversized_body_is_refused_over_a_real_socket(monkeypatch):
+    """The cap on the bytes that actually arrive.
 
-    Counting only the decompressed output would let an unbounded number of
-    bytes arrive as long as little came out of them, held back by nothing
-    but the timeout. Random data gzips to slightly *more* than it started
-    as, so a cap between the two sizes trips the wire side alone.
+    Over a real connection, not a mock transport — `aiter_raw` and the
+    counting are the thing under test, and a mock transport hands the body
+    over without a wire to count.
 
-    Two notes on the setup, both deliberate:
-
-    - It needs a real socket. `httpx.MockTransport` reports
-      `num_bytes_downloaded == 0`, so the wire axis cannot be exercised
-      through it at all — a cap no test can reach is a cap that rots.
-    - The address rule refuses loopback, correctly, which is exactly what
-      makes a local test server unreachable. So that one guard is lifted
-      here to test this one. It has twenty tests of its own above.
+    The address rule refuses loopback, correctly, which is what makes a
+    local test server unreachable. That one guard is lifted here to test
+    this one; it has twenty tests of its own above.
     """
-    import gzip
-    import os
-
     import api.core.safe_fetch as safe_fetch_module
 
-    raw = os.urandom(20_000)
-    payload = gzip.compress(raw)
-    assert len(payload) > len(raw)  # incompressible: wire exceeds output
-    cap = (len(raw) + len(payload)) // 2
-
-    port, shutdown = _gzip_server(payload)
+    port, stop = _sized_server(b"x" * 50_000)
     try:
         monkeypatch.setattr(safe_fetch_module, "is_reachable", lambda ip: True)
         with pytest.raises(UnsafeUrl) as err:
-            await safe_get(f"http://127.0.0.1:{port}/", max_bytes=cap)
+            await safe_get(f"http://127.0.0.1:{port}/", max_bytes=10_000)
         assert err.value.code == "too_large"
     finally:
-        shutdown()
+        stop()
 
 
 async def test_the_same_body_under_the_cap_comes_back_over_a_real_socket(monkeypatch):
@@ -524,19 +556,13 @@ async def test_the_same_body_under_the_cap_comes_back_over_a_real_socket(monkeyp
     Also the one end-to-end pass over a real connection — resolve, pin,
     Host header, stream, decode — rather than through a mock transport.
     """
-    import gzip
-    import os
-
     import api.core.safe_fetch as safe_fetch_module
 
-    raw = os.urandom(20_000)
-    payload = gzip.compress(raw)
-
-    port, shutdown = _gzip_server(payload)
+    port, stop = _sized_server(b"x" * 50_000)
     try:
         monkeypatch.setattr(safe_fetch_module, "is_reachable", lambda ip: True)
         out = await safe_get(f"http://127.0.0.1:{port}/", max_bytes=1_000_000)
         assert out.status_code == 200
-        assert len(out.text) > 0
+        assert len(out.text) == 50_000
     finally:
-        shutdown()
+        stop()

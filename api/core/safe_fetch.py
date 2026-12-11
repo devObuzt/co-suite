@@ -55,11 +55,10 @@ MAX_REDIRECTS = 3
 """سقف القفزات. ثلاثة بتكفي لـwww→apex و http→https ومرّة احتياط."""
 
 MAX_BYTES = 2 * 1024 * 1024
-"""سقف حجم الرد، **على المحورين**: اللي نزل على السلك، واللي طلع بعد الفشّ.
+"""سقف حجم الرد، على البايتات اللي **وصلت** — مش على اللي طلع من فشّ.
 
-صفحة بزنس بتوطّى بكتير. والمحورين لأن واحد ما بيكفي: عدّ المخرج لحاله
-بيخلّي ردّاً مضغوطاً بلا حدّ ينزل طول ما اللي بيطلع منه صغير (الـtimeout
-وحده بيحدّه)، وعدّ السلك لحاله بيخلّي ٢ ميغا مضغوطة تنفشّ لجيجا.
+صفحة بزنس بتوطّى بكتير. والسقف صادق لأنّا ما منفشّ شي أبداً (شوف
+`safe_get`): اللي عدّيناه هو اللي نزل على السلك.
 """
 
 DEFAULT_TIMEOUT = 15.0
@@ -255,16 +254,30 @@ async def safe_get(
                         current = urljoin(current, location)
                         continue
 
+                    # **ولا فشّ لبايتات ما إحنا اخترناها.** طلبنا `identity`،
+                    # فرد بيرجع مضغوط هو سيرفر بيهمل الطلب — وتشغيل فاشّ
+                    # عليه بيفتح قنبلة فشّ ما السقف بيمسكها: `aiter_bytes`
+                    # بتفشّ **قبل** ما أعدّ، فقطعة خام وحدة (٦٤ كيلو) بتطلع
+                    # عشرات الميغات بالذاكرة وبعدها بينتنتبه السقف. وخمس
+                    # روابط بالتوازي بتضرب هاد بخمسة.
+                    #
+                    # فالرفض أرخص وأصدق من أي حساب نِسَب. ولو طلع موقع
+                    # حقيقي بيهمل `identity`، بينبيّن كـ`bad_encoding`
+                    # باللوغ ووقتها منضيف فشّ طبقة وحدة بـ`max_length`.
+                    encoding = (
+                        response.headers.get("content-encoding") or ""
+                    ).strip().lower()
+                    if encoding and encoding != "identity":
+                        raise UnsafeUrl("bad_encoding", f"{host}: {encoding}")
+
                     body = bytearray()
+                    # والرفض فوق هو اللي بيخلّي هالعدّ صادقاً: httpx بتختار
+                    # الفاشّ من هيدر `Content-Encoding`، فبلا ترميز ما في
+                    # فاشّ ممكن يشتغل — واللي بتطلعه `aiter_bytes` هون هو
+                    # البايتات اللي وصلت. فالذاكرة محدودة بالسقف + قطعة خام.
                     async for chunk in response.aiter_bytes():
                         body.extend(chunk)
-                        # المحورين بنفس الحلقة، وتدريجياً مش بالآخر: الوقفة
-                        # التدريجية هي اللي تخلّي الذاكرة محدودة بسقف + قطعة.
-                        # والسلك لأن سيرفر بيقدر يهمل `identity` ويضغط برضو.
-                        if (
-                            len(body) > max_bytes
-                            or response.num_bytes_downloaded > max_bytes
-                        ):
+                        if len(body) > max_bytes:
                             raise UnsafeUrl("too_large", f"{host} > {max_bytes}")
                     text = bytes(body).decode(
                         response.charset_encoding or "utf-8", errors="replace"
