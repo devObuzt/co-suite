@@ -1,0 +1,263 @@
+"""جالب واحد لكل رابط بييجي من برّا.
+
+السكرابر بياخد روابط من المستخدم (أونبوردنغ كوسوت) ومن إيجنت OneShare —
+والإيجنت بيقرا محادثات إنبوكس، فالرابط ممكن يكون أصله نصّ زبون. يعني جلب
+على السيرفر بعنوان ما حدا منّا اختاره: SSRF بالتعريف.
+
+وخطورته هون إنه **مش أعمى**: النصّ المقروء بينحطّ ببرومبت الـAI والمسوّدة
+بترجع للمنادي، فالرابط الداخلي بينقرا ومحتواه بيطلع. وحتى لما الجلب يفشل،
+نصّ الخطأ الراجع بيصير أوراكل.
+
+فهاد الملف هو الباب الوحيد، وبيحمل أربع ضمانات:
+
+١. **سماح مش منع.** العنوان بيمرق بس إذا `is_global` — مش «مش خاص». جرّبت
+   اللائحتين و`is_private` بتفوّت: `100.64.0.0/10` (CGNAT) ما بترجع لا خاصّة
+   ولا عامّة، فلائحة منع مبنية عليها كانت بتمرّقها. والسماح بيقفل كل مدى
+   بنسيته — benchmarking، documentation، 240/4 — بلا ما أعدّهن.
+   واستثناءان لازم ينضافوا بالإيد لأن `is_global` بترجّع **True** إلهن:
+   multicast، و`64:ff9b::/96` (NAT64 بيغلّف IPv4 جوّا IPv6، فـ
+   `64:ff9b::7f00:1` هو `127.0.0.1` على شبكة فيها NAT64).
+
+٢. **كل عنوان بينحلّ لازم يمرق، مش واحد منهن.** مضيف بيعلن A عام وA خاص
+   هو تهرّب معروف، وصفحة بزنس حقيقية ما إلها سبب تعلن `127.0.0.1`.
+
+٣. **التثبيت على العنوان المفحوص.** منفحص ثم منوصل **لنفس الـIP**، والمضيف
+   الأصلي بيروح بهيدر `Host` وبـSNI. بلا هاد يضلّ في نافذة DNS rebinding:
+   الفحص بيشوف عاماً والوصل بيحلّ من جديد فيطلع خاصّاً. (مفحوص إنه يمشي
+   بـhttpx 0.28 والتحقّق من الشهادة بيضلّ شغّال.)
+
+٤. **ولا تحويل تلقائي.** كل قفزة بتعيد ١ و٢ و٣، وبسقف. التحويل هو اللي
+   بيخلّي أي فحص من جهة المنادي تجميلاً: رابط عام بريء بيعمل 302 لعنوان
+   داخلي.
+
+وفوقهن: التحقّق من الشهادة **شغّال** (كان مطفي)، وسقف لحجم الرد، ونصّ
+الخطأ ما بيرجع للمنادي — بينلوغ وبيرجع كود.
+
+**اللي هاد الملف ما بيعمله:** عزل شبكي. لو الكونتينر ما إله وصول للشبكة
+الداخلية أصلاً، كل اللي فوق بيصير حزاماً ثانياً. هاد الجواب المعماري الصح
+وهو مؤجّل عن قصد، مش منسي.
+"""
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import json
+import logging
+import socket
+from dataclasses import dataclass
+from urllib.parse import urljoin, urlparse, urlunparse
+
+import httpx
+
+log = logging.getLogger(__name__)
+
+MAX_REDIRECTS = 3
+"""سقف القفزات. ثلاثة بتكفي لـwww→apex و http→https ومرّة احتياط."""
+
+MAX_BYTES = 2 * 1024 * 1024
+"""سقف حجم الرد. صفحة بزنس بتوطّى بكتير، والسقف بيمنع ردّاً ما بيخلص."""
+
+DEFAULT_TIMEOUT = 15.0
+
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+_SAFE_SCHEMES = frozenset({"http", "https"})
+
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+class UnsafeUrl(Exception):
+    """الرابط بيشاور على محلّ ما منروحه، أو الجلب فشل.
+
+    `code` كود مغلق للّوغ وللمنادي؛ `detail` للّوغ **وبس**. نصّ الاستثناء
+    الأصلي ما بيرجع للمنادي: الرد اللي بيحمل `str(e)` بيصير أوراكل بيقول
+    للمهاجم شو في جوّا الشبكة.
+    """
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(code)
+        self.code = code
+        self.detail = detail
+
+
+@dataclass(frozen=True)
+class Fetched:
+    """رد مقروء وجاهز. بيحمل اللي محلّات النداء بتستعمله وبس."""
+
+    status_code: int
+    text: str
+    url: str
+
+    def json(self) -> object:
+        return json.loads(self.text)
+
+
+def _embedded_v4(ip: ipaddress.IPv6Address) -> ipaddress.IPv4Address | None:
+    """الـIPv4 المغلّف جوّا IPv6، لو في.
+
+    تلات أشكال بتغلّف IPv4: mapped (`::ffff:a.b.c.d`)، 6to4 (`2002::/16`)،
+    و NAT64 (`64:ff9b::/96`). الأولان `is_global` بترجّع False إلهن فما
+    بينحتاجوا هون، بس بنرجّعهن كمان عشان الفحص يكون على العنوان الحقيقي مش
+    على غلافه.
+    """
+    if ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    if ip.sixtofour is not None:
+        return ip.sixtofour
+    if ip in _NAT64:
+        return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    return None
+
+
+def is_reachable(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """هل منسمح نوصل لهالعنوان؟ **سماح**: الأصل لأ.
+
+    والغلاف بينشال قبل الحكم: `64:ff9b::7f00:1` لازم ينحكم عليه كـ
+    `127.0.0.1` مش كعنوان IPv6 عامّ.
+    """
+    if isinstance(ip, ipaddress.IPv6Address):
+        inner = _embedded_v4(ip)
+        if inner is not None:
+            return is_reachable(inner)
+    return bool(ip.is_global) and not ip.is_multicast
+
+
+def vet_url(raw: str) -> tuple[str, str, int]:
+    """`(scheme, host, port)` للرابط، أو `UnsafeUrl`.
+
+    بيرفض كل إشي غير http/https، وبيرفض بيانات الدخول بالرابط
+    (`https://user:pass@host/`): ما إلها محلّ بصفحة بزنس عامّة، ووجودها
+    بيخلّي الرابط يقرا متل مضيف وهو مضيف تاني.
+    """
+    try:
+        parsed = urlparse(raw)
+    except ValueError as err:
+        raise UnsafeUrl("bad_url", str(err)) from err
+
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in _SAFE_SCHEMES:
+        raise UnsafeUrl("bad_scheme", scheme)
+    if parsed.username or parsed.password:
+        raise UnsafeUrl("credentials_in_url")
+
+    host = parsed.hostname
+    if not host:
+        raise UnsafeUrl("no_host")
+
+    try:
+        port = parsed.port or _DEFAULT_PORTS[scheme]
+    except ValueError as err:
+        raise UnsafeUrl("bad_port", str(err)) from err
+
+    return scheme, host, port
+
+
+async def resolve_vetted(host: str, port: int) -> str:
+    """بيحلّ المضيف وبيفحص **كل** عنوان راجع، وبيرجّع واحد منهن.
+
+    عنوان واحد ساقط بيسقّط الرابط كلّه (ضمانة ٢). ولو المضيف أصلاً عنوان
+    رقمي، `getaddrinfo` بترجّعه كما هو فنفس الحكم بينطبق.
+    """
+    try:
+        infos = await asyncio.to_thread(
+            socket.getaddrinfo, host, port, 0, socket.SOCK_STREAM
+        )
+    except OSError as err:
+        raise UnsafeUrl("dns_failed", f"{host}: {err}") from err
+
+    addresses = []
+    for info in infos:
+        try:
+            addresses.append(ipaddress.ip_address(info[4][0]))
+        except ValueError:
+            continue
+    if not addresses:
+        raise UnsafeUrl("dns_empty", host)
+
+    blocked = [str(ip) for ip in addresses if not is_reachable(ip)]
+    if blocked:
+        # المضيف باللوغ، مش بالرد: الرد بيحمل الكود وبس.
+        log.warning(
+            "[safe_fetch] refused %s — resolves to a non-public address: %s",
+            host,
+            ", ".join(blocked),
+        )
+        raise UnsafeUrl("host_not_public", f"{host} -> {blocked}")
+
+    return str(addresses[0])
+
+
+def _pin(url: str, ip: str, port: int, scheme: str) -> str:
+    """نفس الرابط بالعنوان الرقمي مكان المضيف — والمسار والـquery كما هن."""
+    literal = f"[{ip}]" if ipaddress.ip_address(ip).version == 6 else ip
+    netloc = literal if port == _DEFAULT_PORTS[scheme] else f"{literal}:{port}"
+    parsed = urlparse(url)
+    return urlunparse(parsed._replace(netloc=netloc))
+
+
+def _host_header(host: str, port: int, scheme: str) -> str:
+    literal = f"[{host}]" if ":" in host else host
+    return literal if port == _DEFAULT_PORTS[scheme] else f"{literal}:{port}"
+
+
+async def safe_get(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    max_bytes: int = MAX_BYTES,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> Fetched:
+    """جلب رابط من برّا، بالضمانات الأربعة فوق. بيرمي `UnsafeUrl`.
+
+    `transport` للفحوص وبس — بالإنتاج بينضلّ `None` فـhttpx بتبني الافتراضي.
+    """
+    current = url
+    # `verify` مكتوب صريح مع إنه الافتراضي: كان `False` بهالمسار، فتركه
+    # ضمنياً بيخلّي القارئ الجاي ما يعرف إنّ هاد قرار.
+    async with httpx.AsyncClient(
+        timeout=timeout,
+        follow_redirects=False,
+        verify=True,
+        transport=transport,
+    ) as client:
+        for _ in range(MAX_REDIRECTS + 1):
+            scheme, host, port = vet_url(current)
+            ip = await resolve_vetted(host, port)
+            request_headers = {
+                **(headers or {}),
+                "Host": _host_header(host, port, scheme),
+            }
+            try:
+                async with client.stream(
+                    "GET",
+                    _pin(current, ip, port, scheme),
+                    headers=request_headers,
+                    # المضيف الأصلي للـSNI، وإلا التحقّق من الشهادة بيفشل
+                    # لأنّا بنوصل لعنوان رقمي.
+                    extensions={"sni_hostname": host},
+                ) as response:
+                    if response.is_redirect:
+                        location = response.headers.get("location")
+                        if not location:
+                            raise UnsafeUrl("redirect_without_location", host)
+                        # نسبةً للرابط الحالي: `Location` بيجوز يكون مساراً.
+                        current = urljoin(current, location)
+                        continue
+
+                    body = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        body.extend(chunk)
+                        if len(body) > max_bytes:
+                            raise UnsafeUrl("too_large", f"{host} > {max_bytes}")
+                    text = bytes(body).decode(
+                        response.charset_encoding or "utf-8", errors="replace"
+                    )
+                    return Fetched(response.status_code, text, current)
+            except UnsafeUrl:
+                raise
+            except httpx.HTTPError as err:
+                log.warning("[safe_fetch] %s failed: %s", host, err)
+                raise UnsafeUrl("fetch_failed", f"{host}: {err}") from err
+
+    raise UnsafeUrl("too_many_redirects", url)

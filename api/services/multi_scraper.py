@@ -12,6 +12,8 @@ from urllib.parse import quote_plus, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
+from ..core.safe_fetch import UnsafeUrl, safe_get
+
 try:
     from ..core.external_calls import external_call
 except ImportError:  # observability module not shipped yet — degrade to a no-op
@@ -79,16 +81,17 @@ async def scrape_website(url: str) -> dict:
     """Extract text, meta tags, colors, logo, services from any website."""
     try:
         async with external_call("scraper", "fetch_website", host=urlparse(url).netloc) as call:
-            async with httpx.AsyncClient(
-                headers=BROWSER_HEADERS, timeout=15,
-                follow_redirects=True, verify=False,
-            ) as client:
-                resp = await client.get(url)
-                html = resp.text
+            resp = await safe_get(url, headers=BROWSER_HEADERS, timeout=15)
+            html = resp.text
             call.note(status_code=resp.status_code)
+    except UnsafeUrl as e:
+        # كود مغلق، مش نصّ الاستثناء: الرد بيرجع للمنادي ومن هونيك للنموذج،
+        # ونصّ خطأ الشبكة بيصير أوراكل بيقول شو في جوّا.
+        log.warning("Website fetch refused for %s: %s (%s)", url, e.code, e.detail)
+        return {"url": url, "error": e.code}
     except Exception as e:
         log.warning("Website fetch failed for %s: %s", url, e)
-        return {"url": url, "error": str(e)}
+        return {"url": url, "error": "fetch_failed"}
 
     soup = BeautifulSoup(html, "html.parser")
 
@@ -363,8 +366,7 @@ async def scrape_instagram(url: str) -> dict:
     try:
         api_url = f"https://i.instagram.com/api/v1/users/web_profile_info/?username={handle}"
         async with external_call("scraper", "fetch_social_profile", platform="instagram", host="i.instagram.com") as call:
-            async with httpx.AsyncClient(headers=IG_HEADERS, timeout=15, follow_redirects=True) as client:
-                resp = await client.get(api_url)
+            resp = await safe_get(api_url, headers=IG_HEADERS, timeout=15)
             call.note(status_code=resp.status_code)
             if resp.status_code != 200:
                 call.fail(f"HTTP {resp.status_code}")
@@ -427,8 +429,9 @@ async def scrape_instagram(url: str) -> dict:
     # ── Attempt 2: og: meta tags from public profile page ────────────────────
     try:
         async with external_call("scraper", "fetch_social_profile", platform="instagram", host="www.instagram.com") as call:
-            async with httpx.AsyncClient(headers=BROWSER_HEADERS, timeout=12, follow_redirects=True) as client:
-                resp = await client.get(f"https://www.instagram.com/{handle}/")
+            resp = await safe_get(
+                f"https://www.instagram.com/{handle}/", headers=BROWSER_HEADERS, timeout=12
+            )
             call.note(status_code=resp.status_code)
         html = resp.text
         soup = BeautifulSoup(html, "html.parser")
@@ -589,9 +592,8 @@ async def scrape_facebook(url: str) -> dict:
     result = {"type": "facebook", "handle": handle, "url": url}
     try:
         async with external_call("scraper", "fetch_social_profile", platform="facebook", host=urlparse(url).netloc) as call:
-            async with httpx.AsyncClient(headers=BROWSER_HEADERS, timeout=12, follow_redirects=True) as client:
-                resp = await client.get(url)
-                html = resp.text
+            resp = await safe_get(url, headers=BROWSER_HEADERS, timeout=12)
+            html = resp.text
             call.note(status_code=resp.status_code)
         soup = BeautifulSoup(html, "html.parser")
         result["og_title"] = _meta(soup, "og:title")
@@ -599,6 +601,9 @@ async def scrape_facebook(url: str) -> dict:
         result["og_image"] = _meta(soup, "og:image")
         body = soup.get_text(" ", strip=True)[:2000]
         result["text"] = body
+    except UnsafeUrl as e:
+        log.warning("Facebook scrape refused for %s: %s (%s)", url, e.code, e.detail)
+        result["error"] = e.code
     except Exception as e:
         log.warning("Facebook scrape failed: %s", e)
     return result
@@ -609,14 +614,16 @@ async def scrape_linkedin(url: str) -> dict:
     result = {"type": "linkedin", "url": url}
     try:
         async with external_call("scraper", "fetch_social_profile", platform="linkedin", host=urlparse(url).netloc) as call:
-            async with httpx.AsyncClient(headers=BROWSER_HEADERS, timeout=12, follow_redirects=True) as client:
-                resp = await client.get(url)
-                html = resp.text
+            resp = await safe_get(url, headers=BROWSER_HEADERS, timeout=12)
+            html = resp.text
             call.note(status_code=resp.status_code)
         soup = BeautifulSoup(html, "html.parser")
         result["og_title"] = _meta(soup, "og:title")
         result["og_description"] = _meta(soup, "og:description")
         result["og_image"] = _meta(soup, "og:image")
+    except UnsafeUrl as e:
+        log.warning("LinkedIn scrape refused for %s: %s (%s)", url, e.code, e.detail)
+        result["error"] = e.code
     except Exception as e:
         log.warning("LinkedIn scrape failed: %s", e)
     return result
@@ -822,8 +829,10 @@ async def gather_all_sources(
     source_reports = []
     for (kind, url), r in zip(metadata, results):
         if isinstance(r, Exception):
-            error = str(r)
-            log.warning("Scrape failed for %s (%s): %s", url, kind, error)
+            # كود، مش `str(r)`: هالحقل بيرجع للمنادي ومن هونيك للنموذج، ونصّ
+            # خطأ الشبكة فيه عناوين وأسباب — أوراكل للّي عم يجرّب.
+            error = r.code if isinstance(r, UnsafeUrl) else "scrape_failed"
+            log.warning("Scrape failed for %s (%s): %s", url, kind, r)
             source_reports.append({
                 "url": url,
                 "kind": kind,

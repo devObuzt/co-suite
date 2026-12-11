@@ -1,0 +1,411 @@
+"""Guards for the one door every outside URL goes through.
+
+These tests exist because the scraper used to fetch any URL it was handed
+with `follow_redirects=True` and `verify=False`, and the fetched text came
+back to the caller through an AI prompt — so an internal address was both
+reachable and readable.
+"""
+import ipaddress
+import socket
+
+import httpx
+import pytest
+
+from api.core.safe_fetch import (
+    MAX_REDIRECTS,
+    Fetched,
+    UnsafeUrl,
+    is_reachable,
+    resolve_vetted,
+    safe_get,
+    vet_url,
+)
+
+
+# ── the address rule ────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "addr",
+    [
+        "8.8.8.8",
+        "1.1.1.1",
+        "104.20.23.154",
+        "2606:4700:10::ac42:93f3",
+        "::ffff:8.8.8.8",  # IPv4-mapped public address is still public
+    ],
+)
+def test_public_addresses_are_reachable(addr):
+    assert is_reachable(ipaddress.ip_address(addr)) is True
+
+
+@pytest.mark.parametrize(
+    "addr",
+    [
+        "169.254.169.254",  # cloud metadata, the classic target
+        "127.0.0.1",
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.1.1",
+        "0.0.0.0",
+        "255.255.255.255",
+        "::1",
+        "fd00::1",
+        "fe80::1",
+        "::ffff:127.0.0.1",  # loopback wearing an IPv6 coat
+        "2002:7f00:0001::",  # 6to4 wrapping 127.0.0.1
+        "198.18.0.1",  # benchmarking
+        "192.0.2.1",  # documentation
+        "240.0.0.1",  # reserved
+    ],
+)
+def test_non_public_addresses_are_refused(addr):
+    assert is_reachable(ipaddress.ip_address(addr)) is False
+
+
+@pytest.mark.parametrize("addr", ["100.64.0.1", "100.127.255.254"])
+def test_cgnat_is_refused_even_though_is_private_says_no(addr):
+    """Why the rule is allow-only, not a deny-list.
+
+    `ipaddress` reports 100.64.0.0/10 as neither private nor global, so a
+    deny-list built on `is_private` lets it through. Allowing only
+    `is_global` closes it, and every other range nobody thought to list.
+    """
+    ip = ipaddress.ip_address(addr)
+    assert ip.is_private is False
+    assert is_reachable(ip) is False
+
+
+@pytest.mark.parametrize("addr", ["224.0.0.1", "239.255.255.255", "ff02::1"])
+def test_multicast_is_refused_even_though_is_global_says_yes(addr):
+    """First of the two exceptions `is_global` gets wrong."""
+    ip = ipaddress.ip_address(addr)
+    if ip.version == 4:
+        assert ip.is_global is True  # the surprise this test exists for
+    assert is_reachable(ip) is False
+
+
+@pytest.mark.parametrize(
+    "addr,wraps",
+    [("64:ff9b::7f00:1", "127.0.0.1"), ("64:ff9b::a9fe:a9fe", "169.254.169.254")],
+)
+def test_nat64_is_refused_even_though_is_global_says_yes(addr, wraps):
+    """Second exception: NAT64 hides an IPv4 address inside a global IPv6 one.
+
+    On a network with NAT64 these reach the wrapped address, and
+    `is_global` returns True for the whole /96.
+    """
+    ip = ipaddress.ip_address(addr)
+    assert ip.is_global is True  # the surprise this test exists for
+    assert ipaddress.ip_address(wraps).is_global is False
+    assert is_reachable(ip) is False
+
+
+# ── the URL rule ────────────────────────────────────────────────────────────
+
+
+def test_vet_url_accepts_http_and_https():
+    assert vet_url("https://afkar.example/about") == ("https", "afkar.example", 443)
+    assert vet_url("http://afkar.example:8080/") == ("http", "afkar.example", 8080)
+
+
+@pytest.mark.parametrize(
+    "raw,code",
+    [
+        ("file:///etc/passwd", "bad_scheme"),
+        ("gopher://afkar.example/", "bad_scheme"),
+        ("ftp://afkar.example/", "bad_scheme"),
+        ("afkar.example", "bad_scheme"),  # no scheme at all
+        ("https://user:pw@afkar.example/", "credentials_in_url"),
+        ("https:///just-a-path", "no_host"),
+    ],
+)
+def test_vet_url_refuses_everything_else(raw, code):
+    with pytest.raises(UnsafeUrl) as err:
+        vet_url(raw)
+    assert err.value.code == code
+
+
+# ── resolution ──────────────────────────────────────────────────────────────
+
+
+def _fake_dns(monkeypatch, *addresses):
+    """Stand in for DNS. Shape matches `getaddrinfo`'s 5-tuple."""
+
+    def getaddrinfo(host, port, *args, **kwargs):
+        out = []
+        for addr in addresses:
+            ip = ipaddress.ip_address(addr)
+            family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+            sockaddr = (addr, port, 0, 0) if ip.version == 6 else (addr, port)
+            out.append((family, socket.SOCK_STREAM, 6, "", sockaddr))
+        return out
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+
+
+async def test_a_public_host_resolves(monkeypatch):
+    _fake_dns(monkeypatch, "93.184.216.34")
+    assert await resolve_vetted("afkar.example", 443) == "93.184.216.34"
+
+
+async def test_a_host_pointing_at_metadata_is_refused(monkeypatch):
+    _fake_dns(monkeypatch, "169.254.169.254")
+    with pytest.raises(UnsafeUrl) as err:
+        await resolve_vetted("totally-normal.example", 443)
+    assert err.value.code == "host_not_public"
+
+
+async def test_one_bad_record_sinks_the_whole_host(monkeypatch):
+    """A host advertising both a public and a private address is refused.
+
+    Mixed records are a known evasion, and a real business page has no
+    reason to advertise 127.0.0.1.
+    """
+    _fake_dns(monkeypatch, "93.184.216.34", "127.0.0.1")
+    with pytest.raises(UnsafeUrl) as err:
+        await resolve_vetted("afkar.example", 443)
+    assert err.value.code == "host_not_public"
+
+
+async def test_dns_failure_is_its_own_code(monkeypatch):
+    def boom(*args, **kwargs):
+        raise socket.gaierror("nope")
+
+    monkeypatch.setattr(socket, "getaddrinfo", boom)
+    with pytest.raises(UnsafeUrl) as err:
+        await resolve_vetted("afkar.example", 443)
+    assert err.value.code == "dns_failed"
+
+
+async def test_the_refusal_does_not_hand_the_caller_the_address(monkeypatch):
+    """`detail` is for the log; the caller gets a closed code.
+
+    A response carrying the resolved address, or the underlying error text,
+    is an oracle for whatever is listening inside the network.
+    """
+    _fake_dns(monkeypatch, "169.254.169.254")
+    with pytest.raises(UnsafeUrl) as err:
+        await resolve_vetted("totally-normal.example", 443)
+    assert err.value.code == "host_not_public"
+    assert "169.254.169.254" not in err.value.code
+
+
+# ── fetching ────────────────────────────────────────────────────────────────
+
+
+def _recording_transport(responses):
+    """Serves `responses` in order and records each request it saw."""
+    seen: list[httpx.Request] = []
+    queue = list(responses)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return queue.pop(0)
+
+    return httpx.MockTransport(handle), seen
+
+
+async def test_it_connects_to_the_vetted_address_not_the_hostname(monkeypatch):
+    """The pin: we check an address, then talk to *that* address.
+
+    Resolving again at connect time is the DNS-rebinding window — the
+    check sees a public address and the connection gets a private one.
+    """
+    _fake_dns(monkeypatch, "93.184.216.34")
+    transport, seen = _recording_transport([httpx.Response(200, text="<html>hi</html>")])
+
+    out = await safe_get("https://afkar.example/about?x=1", transport=transport)
+
+    assert out == Fetched(200, "<html>hi</html>", "https://afkar.example/about?x=1")
+    assert str(seen[0].url) == "https://93.184.216.34/about?x=1"
+    assert seen[0].headers["host"] == "afkar.example"
+    assert seen[0].extensions["sni_hostname"] == "afkar.example"
+
+
+async def test_a_non_default_port_survives_the_pin(monkeypatch):
+    _fake_dns(monkeypatch, "93.184.216.34")
+    transport, seen = _recording_transport([httpx.Response(200, text="ok")])
+
+    await safe_get("http://afkar.example:8080/p", transport=transport)
+
+    assert str(seen[0].url) == "http://93.184.216.34:8080/p"
+    assert seen[0].headers["host"] == "afkar.example:8080"
+
+
+async def test_an_ipv6_host_is_bracketed_in_the_pinned_url(monkeypatch):
+    _fake_dns(monkeypatch, "2606:4700:10::ac42:93f3")
+    transport, seen = _recording_transport([httpx.Response(200, text="ok")])
+
+    await safe_get("https://afkar.example/", transport=transport)
+
+    assert str(seen[0].url) == "https://[2606:4700:10::ac42:93f3]/"
+
+
+async def test_caller_headers_are_kept_but_host_is_ours(monkeypatch):
+    _fake_dns(monkeypatch, "93.184.216.34")
+    transport, seen = _recording_transport([httpx.Response(200, text="ok")])
+
+    await safe_get(
+        "https://afkar.example/",
+        headers={"User-Agent": "a-browser", "Host": "spoofed.example"},
+        transport=transport,
+    )
+
+    assert seen[0].headers["user-agent"] == "a-browser"
+    assert seen[0].headers["host"] == "afkar.example"
+
+
+# ── redirects: the reason a caller-side check is cosmetic ───────────────────
+
+
+async def test_a_redirect_to_an_internal_address_is_refused(monkeypatch):
+    """The whole point. A clean public URL 302s to the metadata service.
+
+    This is why hardening cannot live in the caller: the caller only ever
+    sees the first URL.
+    """
+    _fake_dns(monkeypatch, "93.184.216.34", "169.254.169.254")
+
+    def getaddrinfo(host, port, *args, **kwargs):
+        addr = "93.184.216.34" if host == "afkar.example" else "169.254.169.254"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (addr, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    transport, seen = _recording_transport(
+        [httpx.Response(302, headers={"location": "http://metadata.internal/creds"})]
+    )
+
+    with pytest.raises(UnsafeUrl) as err:
+        await safe_get("https://afkar.example/", transport=transport)
+
+    assert err.value.code == "host_not_public"
+    assert len(seen) == 1  # it never fetched the second hop
+
+
+async def test_a_redirect_to_a_public_address_is_followed(monkeypatch):
+    _fake_dns(monkeypatch, "93.184.216.34")
+    transport, seen = _recording_transport(
+        [
+            httpx.Response(301, headers={"location": "https://afkar.example/new"}),
+            httpx.Response(200, text="moved here"),
+        ]
+    )
+
+    out = await safe_get("https://afkar.example/old", transport=transport)
+
+    assert out.text == "moved here"
+    assert out.url == "https://afkar.example/new"
+    assert len(seen) == 2
+
+
+async def test_a_relative_location_resolves_against_the_current_url(monkeypatch):
+    _fake_dns(monkeypatch, "93.184.216.34")
+    transport, seen = _recording_transport(
+        [
+            httpx.Response(302, headers={"location": "/landing"}),
+            httpx.Response(200, text="ok"),
+        ]
+    )
+
+    out = await safe_get("https://afkar.example/deep/page", transport=transport)
+
+    assert out.url == "https://afkar.example/landing"
+
+
+async def test_a_redirect_loop_stops_at_the_cap(monkeypatch):
+    _fake_dns(monkeypatch, "93.184.216.34")
+    transport, seen = _recording_transport(
+        [httpx.Response(302, headers={"location": "https://afkar.example/again"})]
+        * (MAX_REDIRECTS + 1)
+    )
+
+    with pytest.raises(UnsafeUrl) as err:
+        await safe_get("https://afkar.example/", transport=transport)
+
+    assert err.value.code == "too_many_redirects"
+    assert len(seen) == MAX_REDIRECTS + 1
+
+
+async def test_a_redirect_with_no_location_is_refused(monkeypatch):
+    _fake_dns(monkeypatch, "93.184.216.34")
+    transport, _ = _recording_transport([httpx.Response(302)])
+
+    with pytest.raises(UnsafeUrl) as err:
+        await safe_get("https://afkar.example/", transport=transport)
+
+    assert err.value.code == "redirect_without_location"
+
+
+# ── the rest of the belt ───────────────────────────────────────────────────
+
+
+async def test_an_oversized_body_is_refused(monkeypatch):
+    _fake_dns(monkeypatch, "93.184.216.34")
+    transport, _ = _recording_transport([httpx.Response(200, content=b"x" * 5000)])
+
+    with pytest.raises(UnsafeUrl) as err:
+        await safe_get("https://afkar.example/", max_bytes=1000, transport=transport)
+
+    assert err.value.code == "too_large"
+
+
+async def test_a_body_at_the_cap_still_comes_back(monkeypatch):
+    _fake_dns(monkeypatch, "93.184.216.34")
+    transport, _ = _recording_transport([httpx.Response(200, content=b"x" * 1000)])
+
+    out = await safe_get("https://afkar.example/", max_bytes=1000, transport=transport)
+
+    assert len(out.text) == 1000
+
+
+async def test_a_transport_error_becomes_a_code_not_a_message(monkeypatch):
+    _fake_dns(monkeypatch, "93.184.216.34")
+
+    def handle(request):
+        raise httpx.ConnectError("Connection refused to 10.0.0.5:8080")
+
+    with pytest.raises(UnsafeUrl) as err:
+        await safe_get("https://afkar.example/", transport=httpx.MockTransport(handle))
+
+    assert err.value.code == "fetch_failed"
+    # The caller gets the code. The address stays in the log.
+    assert "10.0.0.5" not in err.value.code
+
+
+async def test_a_non_200_is_returned_not_raised(monkeypatch):
+    """A 404 is the site's answer, not a failure of ours — callers check it."""
+    _fake_dns(monkeypatch, "93.184.216.34")
+    transport, _ = _recording_transport([httpx.Response(404, text="nope")])
+
+    out = await safe_get("https://afkar.example/", transport=transport)
+
+    assert out.status_code == 404
+
+
+async def test_json_bodies_still_parse(monkeypatch):
+    _fake_dns(monkeypatch, "93.184.216.34")
+    transport, _ = _recording_transport([httpx.Response(200, json={"a": 1})])
+
+    out = await safe_get("https://afkar.example/api", transport=transport)
+
+    assert out.json() == {"a": 1}
+
+
+async def test_tls_verification_is_on(monkeypatch):
+    """It was `verify=False`. If anyone turns it back off, this goes red."""
+    _fake_dns(monkeypatch, "93.184.216.34")
+    built: list[dict] = []
+    real_init = httpx.AsyncClient.__init__
+
+    def spy(self, *args, **kwargs):
+        built.append(kwargs)
+        return real_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "__init__", spy)
+    transport, _ = _recording_transport([httpx.Response(200, text="ok")])
+
+    await safe_get("https://afkar.example/", transport=transport)
+
+    assert built[0]["verify"] is True
+    assert built[0]["follow_redirects"] is False
