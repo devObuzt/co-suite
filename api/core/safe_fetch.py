@@ -342,15 +342,20 @@ async def _fetch(
         for _ in range(MAX_REDIRECTS + 1):
             scheme, host, port = vet_url(current)
             ip = await resolve_vetted(host, port)
-            request_headers = {
-                **(headers or {}),
-                "Host": _host_header(host, port, scheme),
-                # **بلا ضغط، وبنفرضها فوق اللي المنادي بعته.** صفحة بتنقرا
-                # لنصّها، فالضغط ما بيشتري إشي هون وبيجيب سطح هجوم كامل:
-                # قنبلة فشّ، وتعدّد طبقات، وسقف بيعدّ شي والسلك بيحمل شي تاني.
-                # وبلاه السقف بيصير صادقاً: اللي عدّيناه هو اللي نزل.
-                "Accept-Encoding": "identity",
-            }
+            # `httpx.Headers` مش dict: مفاتيحها ما بتفرّق بين كبير وصغير.
+            # كان دمج dict عادي، فالفرض كان بيمشي بس على المفتاح `"Host"`
+            # بحرفه الكبير. مقيس على السلك: منادي بيبعت `{"host": ...}` كان
+            # بيطلع بهيدرين `Host`، ومنادي بيبعت `{"accept-encoding": "gzip"}`
+            # كان بيطلع طالب gzip فعلاً — يعني فرضية «ما طلبنا ضغط» تنهار
+            # والرد بينرفض `bad_encoding`. مش موصول اليوم (هيدراتنا بحرف كبير
+            # وما بتحمل ولا واحد منهن) — فهاد قفل قبل ما ينفتح.
+            request_headers = httpx.Headers(headers or {})
+            request_headers["Host"] = _host_header(host, port, scheme)
+            # **بلا ضغط، وبنفرضها فوق اللي المنادي بعته.** صفحة بتنقرا
+            # لنصّها، فالضغط ما بيشتري إشي هون وبيجيب سطح هجوم كامل:
+            # قنبلة فشّ، وتعدّد طبقات، وسقف بيعدّ شي والسلك بيحمل شي تاني.
+            # وبلاه السقف بيصير صادقاً: اللي عدّيناه هو اللي نزل.
+            request_headers["Accept-Encoding"] = "identity"
             try:
                 async with client.stream(
                     "GET",
@@ -361,7 +366,15 @@ async def _fetch(
                     extensions={"sni_hostname": host},
                 ) as response:
                     if response.is_redirect:
-                        location = response.headers.get("location")
+                        # هيدر `Location` مكرّر: httpx بتوصل القيم بـ`", "`،
+                        # فـ`urljoin` كان بيشتغل على النصّ الموصول. مقيس:
+                        # طلبنا `/ok,%20http://127.0.0.1:1/x`. مش تهرّب —
+                        # المضيف بيجي من المكوّن الأول وبينفحص من جديد — بس
+                        # رد متل هاد مش رد سيرفر سليم، فرفضه أصدق من ترقيعه.
+                        locations = response.headers.get_list("location")
+                        if len(locations) > 1:
+                            raise UnsafeUrl("duplicate_location", host)
+                        location = locations[0] if locations else ""
                         if not location:
                             raise UnsafeUrl("redirect_without_location", host)
                         # نسبةً للرابط الحالي: `Location` بيجوز يكون مساراً.
@@ -393,7 +406,9 @@ async def _fetch(
                         body.extend(chunk)
                         if len(body) > max_bytes:
                             raise UnsafeUrl("too_large", f"{host} > {max_bytes}")
-                    text = bytes(body).decode(
+                    # `bytearray.decode` مباشرة: `bytes(body)` كان نسخة كاملة
+                    # زايدة — ميغتين لكل جلب متوازي عند السقف.
+                    text = body.decode(
                         response.charset_encoding or "utf-8", errors="replace"
                     )
                     return Fetched(response.status_code, text, current)

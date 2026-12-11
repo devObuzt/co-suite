@@ -261,12 +261,20 @@ async def test_the_refusal_does_not_hand_the_caller_the_address(monkeypatch):
 
     A response carrying the resolved address, or the underlying error text,
     is an oracle for whatever is listening inside the network.
+
+    The second assertion reads `str(err.value)`, not `err.value.code`:
+    `code` was already asserted equal to a fixed constant on the line
+    above, so searching *it* for the address could not fail. The exception
+    message is the value that actually travels — `super().__init__(code)`
+    is what keeps `detail` out of it, and this is the test that notices if
+    that changes.
     """
     _fake_dns(monkeypatch, "169.254.169.254")
     with pytest.raises(UnsafeUrl) as err:
         await resolve_vetted("totally-normal.example", 443)
     assert err.value.code == "host_not_public"
-    assert "169.254.169.254" not in err.value.code
+    assert "169.254.169.254" not in str(err.value)
+    assert "169.254.169.254" in err.value.detail  # it belongs in the log
 
 
 # ── fetching ────────────────────────────────────────────────────────────────
@@ -320,18 +328,47 @@ async def test_an_ipv6_host_is_bracketed_in_the_pinned_url(monkeypatch):
     assert str(seen[0].url) == "https://[2606:4700:10::ac42:93f3]/"
 
 
-async def test_caller_headers_are_kept_but_host_is_ours(monkeypatch):
+@pytest.mark.parametrize("host_key", ["Host", "host", "HOST", "hOsT"])
+async def test_caller_headers_are_kept_but_host_is_ours(monkeypatch, host_key):
+    """However the caller spells `Host`, exactly one goes on the wire.
+
+    Merging plain dicts overrode only the exact key `"Host"`, so a caller
+    passing `{"host": ...}` shipped *two* `Host` headers — measured on the
+    wire — and which one a server honours is the server's choice. The same
+    hole let `{"accept-encoding": "gzip"}` through, which would really ask
+    for gzip and get the answer thrown away as `bad_encoding`. So both
+    headers are asserted here as lists, not by lookup: a lookup returns the
+    first match and says nothing about a second.
+    """
     _fake_dns(monkeypatch, "93.184.216.34")
     transport, seen = _recording_transport([httpx.Response(200, text="ok")])
 
     await safe_get(
         "https://afkar.example/",
-        headers={"User-Agent": "a-browser", "Host": "spoofed.example"},
+        headers={"User-Agent": "a-browser", host_key: "spoofed.example"},
         transport=transport,
     )
 
     assert seen[0].headers["user-agent"] == "a-browser"
-    assert seen[0].headers["host"] == "afkar.example"
+    assert seen[0].headers.get_list("host") == ["afkar.example"]
+
+
+@pytest.mark.parametrize(
+    "encoding_key", ["Accept-Encoding", "accept-encoding", "ACCEPT-ENCODING"]
+)
+async def test_the_caller_cannot_ask_for_compression_in_any_casing(
+    monkeypatch, encoding_key
+):
+    _fake_dns(monkeypatch, "93.184.216.34")
+    transport, seen = _recording_transport([httpx.Response(200, text="ok")])
+
+    await safe_get(
+        "https://afkar.example/",
+        headers={encoding_key: "gzip, deflate, br"},
+        transport=transport,
+    )
+
+    assert seen[0].headers.get_list("accept-encoding") == ["identity"]
 
 
 # ── redirects: the reason a caller-side check is cosmetic ───────────────────
@@ -415,6 +452,32 @@ async def test_a_redirect_with_no_location_is_refused(monkeypatch):
     assert err.value.code == "redirect_without_location"
 
 
+async def test_a_redirect_with_two_locations_is_refused(monkeypatch):
+    """Repeated `Location` headers are refused, not joined and parsed.
+
+    httpx joins repeated headers with `", "`, so urljoining the joined
+    value asked for `/ok,%20http://127.0.0.1:1/x` — one nonsense path.
+    Not a bypass, since the host still comes from the first component and
+    is re-vetted, but a response like this is not a well-formed redirect
+    and guessing which half was meant is not our job.
+    """
+    _fake_dns(monkeypatch, "93.184.216.34")
+    response = httpx.Response(
+        302,
+        headers=[
+            ("location", "/ok"),
+            ("location", "http://127.0.0.1:1/x"),
+        ],
+    )
+    transport, seen = _recording_transport([response])
+
+    with pytest.raises(UnsafeUrl) as err:
+        await safe_get("https://afkar.example/", transport=transport)
+
+    assert err.value.code == "duplicate_location"
+    assert len(seen) == 1  # it never followed either one
+
+
 # ── the rest of the belt ───────────────────────────────────────────────────
 
 
@@ -447,8 +510,11 @@ async def test_a_transport_error_becomes_a_code_not_a_message(monkeypatch):
         await safe_get("https://afkar.example/", transport=httpx.MockTransport(handle))
 
     assert err.value.code == "fetch_failed"
-    # The caller gets the code. The address stays in the log.
-    assert "10.0.0.5" not in err.value.code
+    # The caller gets the code. The address stays in the log — so the thing
+    # worth searching is the message, not `code`, which the line above has
+    # already pinned to a constant that cannot contain an address.
+    assert "10.0.0.5" not in str(err.value)
+    assert "10.0.0.5" in err.value.detail
 
 
 async def test_a_non_200_is_returned_not_raised(monkeypatch):
