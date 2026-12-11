@@ -86,15 +86,19 @@ async def extract_brand(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    await enforce_funnel_call_limit(db, current_user, "extract_brand", 5)
-    suite = await require_suite_access(db, data.suite_id, current_user)
-
     # Filter empty strings
     urls = [u.strip() for u in data.urls if u.strip()]
     # سقف طول الرابط متل `internal.py`: رابط بميغا ما بينفع يكون صفحة بزنس،
     # وبينحمل بالذاكرة وبينروح لـ`urlparse` وللّوغ قبل ما ينرفض.
+    #
+    # و**قبل** سقف النداءات عن قصد: سقف العدد بينرفض بـPydantic فما بيحرق
+    # خانة من حصّة الشخص، فلو هاد انرفض بعد العدّاد كان مدخل خربان واحد
+    # يحرق خانة والتاني لأ — سقفان بيتصرّفوا مختلف على نفس المدخل الخربان.
     if any(len(u) > MAX_URL_LENGTH for u in urls):
         raise HTTPException(status_code=400, detail="url_too_long")
+
+    await enforce_funnel_call_limit(db, current_user, "extract_brand", 5)
+    suite = await require_suite_access(db, data.suite_id, current_user)
 
     try:
         if urls:

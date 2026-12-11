@@ -79,3 +79,60 @@ async def test_a_normal_url_still_reaches_the_scraper(monkeypatch):
     await onboarding.extract_brand(body, current_user=object(), db=object())
 
     assert calls == [["https://afkar.example/"]]
+
+
+async def test_an_over_long_url_does_not_burn_a_quota_slot(monkeypatch):
+    """The two caps must treat a malformed input the same way.
+
+    The URL-count cap is a Pydantic `max_length`, so it rejects before the
+    handler runs and never touches the funnel counter. The length cap is a
+    hand-written check, and while it sat after `enforce_funnel_call_limit`
+    one malformed URL cost the person a call out of five while the other cap
+    cost nothing — same bad input, different price.
+    """
+    gate_calls: list[str] = []
+
+    async def counting_gate(_db, _user, action, _limit):
+        gate_calls.append(action)
+
+    async def no_gate(*args, **kwargs):
+        return None
+
+    async def fake_extract(urls, *args, **kwargs):
+        return {}
+
+    monkeypatch.setattr(onboarding, "enforce_funnel_call_limit", counting_gate)
+    monkeypatch.setattr(onboarding, "require_suite_access", no_gate)
+    monkeypatch.setattr(onboarding, "extract_brand_from_sources", fake_extract)
+
+    body = onboarding.ExtractBrandRequest(
+        suite_id="s1", urls=["https://afkar.example/" + "a" * 3000]
+    )
+    with pytest.raises(HTTPException) as err:
+        await onboarding.extract_brand(body, current_user=object(), db=object())
+
+    assert err.value.detail == "url_too_long"
+    assert gate_calls == []  # the counter was never reached
+
+
+async def test_a_good_url_does_burn_a_quota_slot(monkeypatch):
+    """The companion: proves the test above pins ordering, not a dead gate."""
+    gate_calls: list[str] = []
+
+    async def counting_gate(_db, _user, action, _limit):
+        gate_calls.append(action)
+
+    async def no_gate(*args, **kwargs):
+        return None
+
+    async def fake_extract(urls, *args, **kwargs):
+        return {}
+
+    monkeypatch.setattr(onboarding, "enforce_funnel_call_limit", counting_gate)
+    monkeypatch.setattr(onboarding, "require_suite_access", no_gate)
+    monkeypatch.setattr(onboarding, "extract_brand_from_sources", fake_extract)
+
+    body = onboarding.ExtractBrandRequest(suite_id="s1", urls=["https://afkar.example/"])
+    await onboarding.extract_brand(body, current_user=object(), db=object())
+
+    assert gate_calls == ["extract_brand"]

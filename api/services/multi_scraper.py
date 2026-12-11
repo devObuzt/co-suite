@@ -59,8 +59,20 @@ def _page_for_log(url: str) -> str:
         if not host:
             # بلا مضيف ما في صفحة نسمّيها، و`//?` أسوأ من `?`.
             return "?"
-        if parsed.port:
-            host = f"{host}:{parsed.port}"
+        if ":" in host:
+            # حرفي IPv6: `.hostname` بترجّعه بلا أقواس، وبلاها `host:port`
+            # بيطلع سطراً ملتبساً ما بينتفكّ (`2001:db8::1:8080`).
+            host = f"[{host}]"
+        try:
+            port = parsed.port
+        except ValueError:
+            # منفذ خربان بيضلّ منفذاً خربان — بس المضيف انفكّ تمام، والسطر
+            # موجود ليسمّي الصفحة. فبنسمّيها بلا المنفذ بدل ما نرجّع `?`
+            # ونفقّد السطر سببه. والكود (`bad_port`) والـ`detail` بيحملوا
+            # السبب أصلاً.
+            port = None
+        if port:
+            host = f"{host}:{port}"
         return urlunparse((parsed.scheme, host, parsed.path, "", "", "")) or "?"
     except ValueError:
         return "?"

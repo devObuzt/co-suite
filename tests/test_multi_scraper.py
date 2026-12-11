@@ -96,8 +96,12 @@ def test_source_fallback_places_store_candidates_in_products():
         # `urlparse` validates the port lazily, on attribute access, not at
         # parse time — so a malformed port parses fine and then raises when
         # the helper reads it. A log helper must never raise.
-        ("https://afkar.example:99999/p", "?"),
-        ("https://afkar.example:x/p", "?"),
+        # منفذ خربان: الصفحة لسا بتنسمّى، بلا المنفذ. السبب بالكود والـdetail.
+        ("https://afkar.example:99999/p", "https://afkar.example/p"),
+        ("https://afkar.example:x/p", "https://afkar.example/p"),
+        # حرفي IPv6 بأقواس، وإلا `2001:db8::1:8080` ملتبس.
+        ("https://[2001:db8::1]:8080/p", "https://[2001:db8::1]:8080/p"),
+        ("https://[2001:db8::1]/p?t=secret", "https://[2001:db8::1]/p"),
         ("https://[::1", "?"),
         ("", "?"),
     ],
