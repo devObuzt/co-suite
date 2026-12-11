@@ -1,3 +1,4 @@
+import pytest
 from bs4 import BeautifulSoup
 
 from api.services.brand_ai import _apply_source_fallbacks
@@ -77,13 +78,35 @@ def test_source_fallback_places_store_candidates_in_products():
     assert result["research_debug"]["final_output"]["products_count"] == 3
 
 
-def test_a_truncated_page_is_logged_by_host(caplog):
+@pytest.mark.parametrize(
+    "url,expected",
+    [
+        # The path survives: it is what tells you which page failed.
+        ("https://afkar.example/shop/services", "https://afkar.example/shop/services"),
+        # The query and the fragment do not: that is where a pasted preview
+        # link carries a token.
+        ("https://afkar.example/p?session=SECRET", "https://afkar.example/p"),
+        ("https://afkar.example/p#access_token=SECRET", "https://afkar.example/p"),
+        ("https://afkar.example/p;jsessionid=SECRET", "https://afkar.example/p"),
+        # Credentials in the netloc go too. `safe_fetch` refuses these, but
+        # the refusal is logged by this very line.
+        ("https://user:SECRET@afkar.example/p", "https://afkar.example/p"),
+        # A non-default port is part of identifying the page.
+        ("http://afkar.example:8080/p?x=1", "http://afkar.example:8080/p"),
+    ],
+)
+def test_a_logged_url_keeps_the_page_and_drops_the_secrets(url, expected):
+    assert multi_scraper._page_for_log(url) == expected
+
+
+def test_a_truncated_page_is_logged_by_page_not_by_secret(caplog):
     """`safe_get` keeps the first 2 MB instead of discarding the page.
 
     Nothing in the extracted brand says the page was cut short, so the one
-    place that can explain a thin result later is the log — and it carries
-    the host, never the URL, which a stranger supplied and which can hold a
-    token in its query string.
+    place that can explain a thin result later is the log — which means the
+    line has to name the page, not just the site. It carries scheme, host
+    and path; the query and fragment a stranger may have pasted a token
+    into are dropped.
     """
     import logging
 
@@ -95,7 +118,7 @@ def test_a_truncated_page_is_logged_by_host(caplog):
 
     logged = " ".join(r.getMessage() for r in caplog.records)
     assert "truncated" in logged
-    assert "afkar.example" in logged
+    assert "https://afkar.example/p" in logged  # the page, not just the host
     assert "SECRET" not in logged
 
 

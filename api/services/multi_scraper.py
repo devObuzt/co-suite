@@ -7,7 +7,7 @@ import asyncio
 import logging
 import re
 from typing import Optional
-from urllib.parse import quote_plus, urlparse
+from urllib.parse import quote_plus, urlparse, urlunparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -33,16 +33,38 @@ except ImportError:  # observability module not shipped yet — degrade to a no-
 log = logging.getLogger(__name__)
 
 
+def _page_for_log(url: str) -> str:
+    """الرابط للّوغ: سكيم ومضيف ومسار، بلا query ولا fragment ولا بيانات دخول.
+
+    الرابط بييجي من برّا — من إنبوكس كتبه زبون — فما بينفع ينزل باللوغ كما
+    هو. والخطر محلّه الـquery والـfragment: حدا بيلزق رابط معاينة وفيه توكن
+    بالـquery أكتر بكتير من توكن كمقطع مسار. وبيانات الدخول بالـnetloc
+    (`https://user:token@host/`) بتنشال كمان — `safe_fetch` بيرفضها، بس هالسطر
+    بينلوغ قبل الرفض كمان.
+
+    و**المسار بيضلّ** — وهون بنفرق عن `safe_fetch._host_for_log` عن قصد:
+    هونيك القرار اللي بينلوغ قرار عن **المضيف**، فالمسار ضجّة. وهون السطر
+    موجود لنعرف **أي صفحة** ما انجلبت، وبلا مسار بيفقد سببه.
+    """
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return "?"
+    host = parsed.hostname or "?"
+    if parsed.port:
+        host = f"{host}:{parsed.port}"
+    return urlunparse((parsed.scheme, host, parsed.path, "", "", "")) or "?"
+
+
 def _note_truncation(kind: str, url: str, resp) -> None:
     """صفحة وصلت للسقف وانقصّت — بتنلوّغ.
 
     `safe_get` ما بيزتّ الرد عند السقف، بيرجّع أول ميغتين ومعلّم `truncated`
     (صفحة تسويق فيها SVG مدموج بتعدّي السقف، وزتّها كان بيرجّع صفر). بس
     «انقصّت» بتفسّر استخراجاً ناقصاً بعدين، فلازم تكون باللوغ لا بالصمت.
-    المضيف وبس: الرابط بييجي من برّا وممكن يحمل توكن بالـquery.
     """
     if getattr(resp, "truncated", False):
-        log.warning("%s page truncated at the fetch cap: %s", kind, urlparse(url).netloc)
+        log.warning("%s page truncated at the fetch cap: %s", kind, _page_for_log(url))
 
 
 BROWSER_HEADERS = {
@@ -101,10 +123,10 @@ async def scrape_website(url: str) -> dict:
     except UnsafeUrl as e:
         # كود مغلق، مش نصّ الاستثناء: الرد بيرجع للمنادي ومن هونيك للنموذج،
         # ونصّ خطأ الشبكة بيصير أوراكل بيقول شو في جوّا.
-        log.warning("Website fetch refused for %s: %s (%s)", url, e.code, e.detail)
+        log.warning("Website fetch refused for %s: %s (%s)", _page_for_log(url), e.code, e.detail)
         return {"url": url, "error": e.code}
     except Exception as e:
-        log.warning("Website fetch failed for %s: %s", url, e)
+        log.warning("Website fetch failed for %s: %s", _page_for_log(url), e)
         return {"url": url, "error": "fetch_failed"}
 
     soup = BeautifulSoup(html, "html.parser")
@@ -619,7 +641,7 @@ async def scrape_facebook(url: str) -> dict:
         body = soup.get_text(" ", strip=True)[:2000]
         result["text"] = body
     except UnsafeUrl as e:
-        log.warning("Facebook scrape refused for %s: %s (%s)", url, e.code, e.detail)
+        log.warning("Facebook scrape refused for %s: %s (%s)", _page_for_log(url), e.code, e.detail)
         result["error"] = e.code
     except Exception as e:
         log.warning("Facebook scrape failed: %s", e)
@@ -640,7 +662,7 @@ async def scrape_linkedin(url: str) -> dict:
         result["og_description"] = _meta(soup, "og:description")
         result["og_image"] = _meta(soup, "og:image")
     except UnsafeUrl as e:
-        log.warning("LinkedIn scrape refused for %s: %s (%s)", url, e.code, e.detail)
+        log.warning("LinkedIn scrape refused for %s: %s (%s)", _page_for_log(url), e.code, e.detail)
         result["error"] = e.code
     except Exception as e:
         log.warning("LinkedIn scrape failed: %s", e)
@@ -877,7 +899,7 @@ async def gather_all_sources(
             # الكود الحقيقي باللوغ، و`CALLER_ERROR` بالتقرير: هالحقل بيوصل
             # للمنادي (شوف `CALLER_ERROR`).
             error = r.code if isinstance(r, UnsafeUrl) else "scrape_failed"
-            log.warning("Scrape failed for %s (%s): %s [%s]", url, kind, r, error)
+            log.warning("Scrape failed for %s (%s): %s [%s]", _page_for_log(url), kind, r, error)
             source_reports.append({
                 "url": url,
                 "kind": kind,
@@ -892,7 +914,7 @@ async def gather_all_sources(
             sources.append(r)
             error = r.get("error")
             if error:
-                log.warning("Source failed for %s (%s): %s", url, kind, error)
+                log.warning("Source failed for %s (%s): %s", _page_for_log(url), kind, error)
             body_text = r.get("body_text") or r.get("text") or ""
             captions = r.get("captions_sample") or ""
             report = {
