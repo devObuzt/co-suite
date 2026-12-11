@@ -7,10 +7,12 @@ import asyncio
 import logging
 import re
 from typing import Optional
-from urllib.parse import quote_plus, urlparse
+from urllib.parse import quote_plus, urlparse, urlunparse
 
 import httpx
 from bs4 import BeautifulSoup
+
+from ..core.safe_fetch import UnsafeUrl, safe_get
 
 try:
     from ..core.external_calls import external_call
@@ -29,6 +31,63 @@ except ImportError:  # observability module not shipped yet — degrade to a no-
         yield _NoopExternalCall()
 
 log = logging.getLogger(__name__)
+
+
+def _page_for_log(url: str) -> str:
+    """الرابط للّوغ: سكيم ومضيف ومسار، بلا query ولا fragment ولا بيانات دخول.
+
+    الرابط بييجي من برّا — من إنبوكس كتبه زبون — فما بينفع ينزل باللوغ كما
+    هو. والخطر محلّه الـquery والـfragment: حدا بيلزق رابط معاينة وفيه توكن
+    بالـquery أكتر بكتير من توكن كمقطع مسار. وبيانات الدخول بالـnetloc
+    (`https://user:token@host/`) بتنشال كمان — `safe_fetch` بيرفضها، بس هالسطر
+    بينلوغ قبل الرفض كمان.
+
+    و**المسار بيضلّ** — وهون بنفرق عن `safe_fetch._host_for_log` عن قصد:
+    هونيك القرار اللي بينلوغ قرار عن **المضيف**، فالمسار ضجّة. وهون السطر
+    موجود لنعرف **أي صفحة** ما انجلبت، وبلا مسار بيفقد سببه.
+
+    والجسم **كلّه** جوّا الـ`try`، لأنّ `urlparse` بتفكّ بتأجيل: المنفذ
+    بينتفحّص وقت ما تقرا `.port` مش وقت الفكّ. مقيس: `https://h:99999/`
+    بتنفكّ تمام و`.port` بترمي. وهاد موصول من نفس الطريق اللي الدالة موجودة
+    لإله — `vet_url` بترفض منفذاً خربان بـ`bad_port`، وسطر الرفض بينادي هون
+    على نفس الرابط — فالرمية كانت بتحوّل `bad_port` المضبوط لـ`scrape_failed`
+    عام. سطر لوغ ما بيصحّ يرمي أبداً.
+    """
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname
+        if not host:
+            # بلا مضيف ما في صفحة نسمّيها، و`//?` أسوأ من `?`.
+            return "?"
+        if ":" in host:
+            # حرفي IPv6: `.hostname` بترجّعه بلا أقواس، وبلاها `host:port`
+            # بيطلع سطراً ملتبساً ما بينتفكّ (`2001:db8::1:8080`).
+            host = f"[{host}]"
+        try:
+            port = parsed.port
+        except ValueError:
+            # منفذ خربان بيضلّ منفذاً خربان — بس المضيف انفكّ تمام، والسطر
+            # موجود ليسمّي الصفحة. فبنسمّيها بلا المنفذ بدل ما نرجّع `?`
+            # ونفقّد السطر سببه. والكود (`bad_port`) والـ`detail` بيحملوا
+            # السبب أصلاً.
+            port = None
+        if port:
+            host = f"{host}:{port}"
+        return urlunparse((parsed.scheme, host, parsed.path, "", "", "")) or "?"
+    except ValueError:
+        return "?"
+
+
+def _note_truncation(kind: str, url: str, resp) -> None:
+    """صفحة وصلت للسقف وانقصّت — بتنلوّغ.
+
+    `safe_get` ما بيزتّ الرد عند السقف، بيرجّع أول ميغتين ومعلّم `truncated`
+    (صفحة تسويق فيها SVG مدموج بتعدّي السقف، وزتّها كان بيرجّع صفر). بس
+    «انقصّت» بتفسّر استخراجاً ناقصاً بعدين، فلازم تكون باللوغ لا بالصمت.
+    """
+    if getattr(resp, "truncated", False):
+        log.warning("%s page truncated at the fetch cap: %s", kind, _page_for_log(url))
+
 
 BROWSER_HEADERS = {
     "User-Agent": (
@@ -79,16 +138,18 @@ async def scrape_website(url: str) -> dict:
     """Extract text, meta tags, colors, logo, services from any website."""
     try:
         async with external_call("scraper", "fetch_website", host=urlparse(url).netloc) as call:
-            async with httpx.AsyncClient(
-                headers=BROWSER_HEADERS, timeout=15,
-                follow_redirects=True, verify=False,
-            ) as client:
-                resp = await client.get(url)
-                html = resp.text
+            resp = await safe_get(url, headers=BROWSER_HEADERS, timeout=15)
+            html = resp.text
             call.note(status_code=resp.status_code)
+        _note_truncation("website", url, resp)
+    except UnsafeUrl as e:
+        # كود مغلق، مش نصّ الاستثناء: الرد بيرجع للمنادي ومن هونيك للنموذج،
+        # ونصّ خطأ الشبكة بيصير أوراكل بيقول شو في جوّا.
+        log.warning("Website fetch refused for %s: %s (%s)", _page_for_log(url), e.code, e.detail)
+        return {"url": url, "error": e.code}
     except Exception as e:
-        log.warning("Website fetch failed for %s: %s", url, e)
-        return {"url": url, "error": str(e)}
+        log.warning("Website fetch failed for %s: %s", _page_for_log(url), e)
+        return {"url": url, "error": "fetch_failed"}
 
     soup = BeautifulSoup(html, "html.parser")
 
@@ -363,9 +424,9 @@ async def scrape_instagram(url: str) -> dict:
     try:
         api_url = f"https://i.instagram.com/api/v1/users/web_profile_info/?username={handle}"
         async with external_call("scraper", "fetch_social_profile", platform="instagram", host="i.instagram.com") as call:
-            async with httpx.AsyncClient(headers=IG_HEADERS, timeout=15, follow_redirects=True) as client:
-                resp = await client.get(api_url)
+            resp = await safe_get(api_url, headers=IG_HEADERS, timeout=15)
             call.note(status_code=resp.status_code)
+            _note_truncation("instagram api", api_url, resp)
             if resp.status_code != 200:
                 call.fail(f"HTTP {resp.status_code}")
 
@@ -427,9 +488,11 @@ async def scrape_instagram(url: str) -> dict:
     # ── Attempt 2: og: meta tags from public profile page ────────────────────
     try:
         async with external_call("scraper", "fetch_social_profile", platform="instagram", host="www.instagram.com") as call:
-            async with httpx.AsyncClient(headers=BROWSER_HEADERS, timeout=12, follow_redirects=True) as client:
-                resp = await client.get(f"https://www.instagram.com/{handle}/")
+            resp = await safe_get(
+                f"https://www.instagram.com/{handle}/", headers=BROWSER_HEADERS, timeout=12
+            )
             call.note(status_code=resp.status_code)
+        _note_truncation("instagram", url, resp)
         html = resp.text
         soup = BeautifulSoup(html, "html.parser")
         result["og_title"] = _meta(soup, "og:title")
@@ -589,16 +652,19 @@ async def scrape_facebook(url: str) -> dict:
     result = {"type": "facebook", "handle": handle, "url": url}
     try:
         async with external_call("scraper", "fetch_social_profile", platform="facebook", host=urlparse(url).netloc) as call:
-            async with httpx.AsyncClient(headers=BROWSER_HEADERS, timeout=12, follow_redirects=True) as client:
-                resp = await client.get(url)
-                html = resp.text
+            resp = await safe_get(url, headers=BROWSER_HEADERS, timeout=12)
+            html = resp.text
             call.note(status_code=resp.status_code)
+        _note_truncation("facebook", url, resp)
         soup = BeautifulSoup(html, "html.parser")
         result["og_title"] = _meta(soup, "og:title")
         result["og_description"] = _meta(soup, "og:description")
         result["og_image"] = _meta(soup, "og:image")
         body = soup.get_text(" ", strip=True)[:2000]
         result["text"] = body
+    except UnsafeUrl as e:
+        log.warning("Facebook scrape refused for %s: %s (%s)", _page_for_log(url), e.code, e.detail)
+        result["error"] = e.code
     except Exception as e:
         log.warning("Facebook scrape failed: %s", e)
     return result
@@ -609,14 +675,17 @@ async def scrape_linkedin(url: str) -> dict:
     result = {"type": "linkedin", "url": url}
     try:
         async with external_call("scraper", "fetch_social_profile", platform="linkedin", host=urlparse(url).netloc) as call:
-            async with httpx.AsyncClient(headers=BROWSER_HEADERS, timeout=12, follow_redirects=True) as client:
-                resp = await client.get(url)
-                html = resp.text
+            resp = await safe_get(url, headers=BROWSER_HEADERS, timeout=12)
+            html = resp.text
             call.note(status_code=resp.status_code)
+        _note_truncation("linkedin", url, resp)
         soup = BeautifulSoup(html, "html.parser")
         result["og_title"] = _meta(soup, "og:title")
         result["og_description"] = _meta(soup, "og:description")
         result["og_image"] = _meta(soup, "og:image")
+    except UnsafeUrl as e:
+        log.warning("LinkedIn scrape refused for %s: %s (%s)", _page_for_log(url), e.code, e.detail)
+        result["error"] = e.code
     except Exception as e:
         log.warning("LinkedIn scrape failed: %s", e)
     return result
@@ -787,6 +856,33 @@ async def search_market_content(keyword: str, location: str, strategy: dict) -> 
 
 # ── Main aggregator ────────────────────────────────────────────────────────────
 
+# حدود الفان-آوت لنداء واحد، **ومحلّهن هون** مش بكل باب: كل رابط هون بيصير
+# جلباً خارجياً، فمين بيحدّد العدد هو اللي بيفتح الاتصالات. الباب الداخلي
+# (`internal.py`) كان مسقّفاً والباب الموثّق (`onboarding.py`) كان مفتوحاً —
+# `urls: list[str] = []` بلا `max_length` وبلا سقف طول، وبينروح لـ
+# `asyncio.gather` بلا عدّ. ثابت واحد بيستعملوه الاتنان بيخلّيهن ما يفترقوا.
+MAX_URLS = 10
+MAX_URL_LENGTH = 2048
+
+CALLER_ERROR = "unavailable"
+"""كل فشل بيرجع للمنادي بنفس القيمة. **الحدّ اللي فيه الكود بيصير أوراكل.**
+
+أكواد `UnsafeUrl` مفيدة لكودنا وللّوغ، بس مسارها متتبّع لبرّا:
+`UnsafeUrl.code` → `source_reports` → `intel["debug"]` →
+`brand["research_debug"]` → جسم الرد بـ`internal.py`. وتلاتة عشر كود بتنفرز
+بتخلّي المنادي يسأل عن أي مضيف ويعرف: `dns_failed` (ما بينحلّ) مقابل
+`host_not_public` (بينحلّ وداخلي) مقابل `fetch_failed` (بينحلّ عام والوصل
+فشل). هاد أوراكل وجود أسماء بالـDNS الداخلي — بيكفي يعدّد `vault.internal`
+وخواتها، ومنادينا إيجنت بيقرا رابطاً من نصّ زبون.
+
+فالتفصيل ضلّ باللوغ — هونيك هو الفايدة — واللي بيطلع للمنادي قيمة وحدة:
+«ما زبط». و`status` ضلّ متل ما هو: إنّ المصدر فشل مش سرّ، السرّ **ليش**.
+
+وملاحظة مقيسة بتضلّ صحيحة: `_build_sources_context` بتقرا `intel["sources"]`
+وبس، فهالأكواد ما بتفوت ببرومبت النموذج.
+"""
+
+
 async def gather_all_sources(
     urls: list[str],
     business_name: Optional[str] = None,
@@ -822,13 +918,15 @@ async def gather_all_sources(
     source_reports = []
     for (kind, url), r in zip(metadata, results):
         if isinstance(r, Exception):
-            error = str(r)
-            log.warning("Scrape failed for %s (%s): %s", url, kind, error)
+            # الكود الحقيقي باللوغ، و`CALLER_ERROR` بالتقرير: هالحقل بيوصل
+            # للمنادي (شوف `CALLER_ERROR`).
+            error = r.code if isinstance(r, UnsafeUrl) else "scrape_failed"
+            log.warning("Scrape failed for %s (%s): %s [%s]", _page_for_log(url), kind, r, error)
             source_reports.append({
                 "url": url,
                 "kind": kind,
                 "status": "failed",
-                "error": error,
+                "error": CALLER_ERROR,
                 "text_chars": 0,
                 "service_candidates": 0,
                 "recent_posts": 0,
@@ -837,13 +935,15 @@ async def gather_all_sources(
         else:
             sources.append(r)
             error = r.get("error")
+            if error:
+                log.warning("Source failed for %s (%s): %s", _page_for_log(url), kind, error)
             body_text = r.get("body_text") or r.get("text") or ""
             captions = r.get("captions_sample") or ""
             report = {
                 "url": url,
                 "kind": r.get("type") or kind,
                 "status": "failed" if error else "ok",
-                "error": error or "",
+                "error": CALLER_ERROR if error else "",
                 "title": r.get("title") or r.get("og_title") or r.get("full_name") or r.get("handle") or "",
                 "text_chars": len(body_text),
                 "description_chars": len(r.get("description") or r.get("og_description") or r.get("bio") or ""),

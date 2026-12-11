@@ -19,6 +19,7 @@ from ..core.service_auth import require_module
 from ..models.suite import Suite
 from ..services.brand_ai import extract_brand_from_sources
 from ..services.brand_links import merge_submitted_links
+from ..services.multi_scraper import MAX_URL_LENGTH, MAX_URLS
 from ..services.suite_erase import erase_manzuma_user
 from ..services.suite_summary import suite_summary
 
@@ -116,9 +117,9 @@ async def write_brand(
     return {"ok": True}
 
 
-# Fan-out bound inside one call; OneShare's own capability caps lower.
-MAX_URLS = 10
-MAX_URL_LENGTH = 2048
+# Fan-out bound inside one call; OneShare's own capability caps lower. The
+# numbers come from the scraper that opens the connections, so this door and
+# the onboarding door cannot drift apart.
 
 
 class ExtractBrandRequest(BaseModel):
