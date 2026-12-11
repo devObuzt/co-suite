@@ -93,6 +93,13 @@ def test_source_fallback_places_store_candidates_in_products():
         ("https://user:SECRET@afkar.example/p", "https://afkar.example/p"),
         # A non-default port is part of identifying the page.
         ("http://afkar.example:8080/p?x=1", "http://afkar.example:8080/p"),
+        # `urlparse` validates the port lazily, on attribute access, not at
+        # parse time — so a malformed port parses fine and then raises when
+        # the helper reads it. A log helper must never raise.
+        ("https://afkar.example:99999/p", "?"),
+        ("https://afkar.example:x/p", "?"),
+        ("https://[::1", "?"),
+        ("", "?"),
     ],
 )
 def test_a_logged_url_keeps_the_page_and_drops_the_secrets(url, expected):
@@ -200,3 +207,19 @@ async def test_a_source_that_works_is_still_reported_as_ok(monkeypatch):
 
 async def _no_search(*args, **kwargs):
     return ""
+
+
+async def test_a_malformed_port_stays_bad_port_and_does_not_become_a_crash():
+    """The precise code survives the refusal log.
+
+    `vet_url` refuses a malformed port with `bad_port`, and the line that
+    logs that refusal passes the same URL to `_page_for_log`. When the
+    helper could raise, the `ValueError` escaped `scrape_website`, the
+    aggregator caught it as a bare exception, and a precise `bad_port`
+    became a generic `scrape_failed` — the opposite of keeping a closed,
+    useful taxonomy in the log. Nothing is fetched here: the port is
+    refused before any connection.
+    """
+    result = await multi_scraper.scrape_website("https://afkar.example:99999/p")
+
+    assert result["error"] == "bad_port"

@@ -45,15 +45,25 @@ def _page_for_log(url: str) -> str:
     و**المسار بيضلّ** — وهون بنفرق عن `safe_fetch._host_for_log` عن قصد:
     هونيك القرار اللي بينلوغ قرار عن **المضيف**، فالمسار ضجّة. وهون السطر
     موجود لنعرف **أي صفحة** ما انجلبت، وبلا مسار بيفقد سببه.
+
+    والجسم **كلّه** جوّا الـ`try`، لأنّ `urlparse` بتفكّ بتأجيل: المنفذ
+    بينتفحّص وقت ما تقرا `.port` مش وقت الفكّ. مقيس: `https://h:99999/`
+    بتنفكّ تمام و`.port` بترمي. وهاد موصول من نفس الطريق اللي الدالة موجودة
+    لإله — `vet_url` بترفض منفذاً خربان بـ`bad_port`، وسطر الرفض بينادي هون
+    على نفس الرابط — فالرمية كانت بتحوّل `bad_port` المضبوط لـ`scrape_failed`
+    عام. سطر لوغ ما بيصحّ يرمي أبداً.
     """
     try:
         parsed = urlparse(url)
+        host = parsed.hostname
+        if not host:
+            # بلا مضيف ما في صفحة نسمّيها، و`//?` أسوأ من `?`.
+            return "?"
+        if parsed.port:
+            host = f"{host}:{parsed.port}"
+        return urlunparse((parsed.scheme, host, parsed.path, "", "", "")) or "?"
     except ValueError:
         return "?"
-    host = parsed.hostname or "?"
-    if parsed.port:
-        host = f"{host}:{parsed.port}"
-    return urlunparse((parsed.scheme, host, parsed.path, "", "", "")) or "?"
 
 
 def _note_truncation(kind: str, url: str, resp) -> None:
