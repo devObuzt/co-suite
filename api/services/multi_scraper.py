@@ -820,6 +820,24 @@ async def search_market_content(keyword: str, location: str, strategy: dict) -> 
 MAX_URLS = 10
 MAX_URL_LENGTH = 2048
 
+CALLER_ERROR = "unavailable"
+"""كل فشل بيرجع للمنادي بنفس القيمة. **الحدّ اللي فيه الكود بيصير أوراكل.**
+
+أكواد `UnsafeUrl` مفيدة لكودنا وللّوغ، بس مسارها متتبّع لبرّا:
+`UnsafeUrl.code` → `source_reports` → `intel["debug"]` →
+`brand["research_debug"]` → جسم الرد بـ`internal.py`. وتلاتة عشر كود بتنفرز
+بتخلّي المنادي يسأل عن أي مضيف ويعرف: `dns_failed` (ما بينحلّ) مقابل
+`host_not_public` (بينحلّ وداخلي) مقابل `fetch_failed` (بينحلّ عام والوصل
+فشل). هاد أوراكل وجود أسماء بالـDNS الداخلي — بيكفي يعدّد `vault.internal`
+وخواتها، ومنادينا إيجنت بيقرا رابطاً من نصّ زبون.
+
+فالتفصيل ضلّ باللوغ — هونيك هو الفايدة — واللي بيطلع للمنادي قيمة وحدة:
+«ما زبط». و`status` ضلّ متل ما هو: إنّ المصدر فشل مش سرّ، السرّ **ليش**.
+
+وملاحظة مقيسة بتضلّ صحيحة: `_build_sources_context` بتقرا `intel["sources"]`
+وبس، فهالأكواد ما بتفوت ببرومبت النموذج.
+"""
+
 
 async def gather_all_sources(
     urls: list[str],
@@ -856,15 +874,15 @@ async def gather_all_sources(
     source_reports = []
     for (kind, url), r in zip(metadata, results):
         if isinstance(r, Exception):
-            # كود، مش `str(r)`: هالحقل بيرجع للمنادي ومن هونيك للنموذج، ونصّ
-            # خطأ الشبكة فيه عناوين وأسباب — أوراكل للّي عم يجرّب.
+            # الكود الحقيقي باللوغ، و`CALLER_ERROR` بالتقرير: هالحقل بيوصل
+            # للمنادي (شوف `CALLER_ERROR`).
             error = r.code if isinstance(r, UnsafeUrl) else "scrape_failed"
-            log.warning("Scrape failed for %s (%s): %s", url, kind, r)
+            log.warning("Scrape failed for %s (%s): %s [%s]", url, kind, r, error)
             source_reports.append({
                 "url": url,
                 "kind": kind,
                 "status": "failed",
-                "error": error,
+                "error": CALLER_ERROR,
                 "text_chars": 0,
                 "service_candidates": 0,
                 "recent_posts": 0,
@@ -873,13 +891,15 @@ async def gather_all_sources(
         else:
             sources.append(r)
             error = r.get("error")
+            if error:
+                log.warning("Source failed for %s (%s): %s", url, kind, error)
             body_text = r.get("body_text") or r.get("text") or ""
             captions = r.get("captions_sample") or ""
             report = {
                 "url": url,
                 "kind": r.get("type") or kind,
                 "status": "failed" if error else "ok",
-                "error": error or "",
+                "error": CALLER_ERROR if error else "",
                 "title": r.get("title") or r.get("og_title") or r.get("full_name") or r.get("handle") or "",
                 "text_chars": len(body_text),
                 "description_chars": len(r.get("description") or r.get("og_description") or r.get("bio") or ""),

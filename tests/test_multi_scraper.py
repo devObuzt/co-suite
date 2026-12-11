@@ -109,3 +109,71 @@ def test_a_whole_page_is_not_logged_as_truncated(caplog):
         multi_scraper._note_truncation("website", resp.url, resp)
 
     assert caplog.records == []
+
+
+async def test_the_caller_cannot_tell_why_a_source_failed(monkeypatch, caplog):
+    """One opaque value for every failure, and the taxonomy in the log.
+
+    `UnsafeUrl.code` travels: source report → `intel["debug"]` →
+    `brand["research_debug"]` → the response body of
+    `POST /internal/v1/extract-brand`. Thirteen distinguishable codes let a
+    caller ask about any hostname and learn whether it resolves
+    (`dns_failed`), resolves to something internal (`host_not_public`), or
+    resolves publicly and refused the connection (`fetch_failed`) — an
+    internal-DNS name-existence oracle, queried by an agent that reads a
+    URL out of a stranger's inbox message.
+    """
+    import json
+    import logging
+
+    from api.core.safe_fetch import UnsafeUrl
+
+    async def fake_safe_get(url, **kwargs):
+        if "vault.internal" in url:
+            raise UnsafeUrl("host_not_public", "vault.internal -> ['10.0.0.5']")
+        raise UnsafeUrl("dns_failed", "nosuchhost.example: [Errno 8] nodename nor servname")
+
+    monkeypatch.setattr(multi_scraper, "safe_get", fake_safe_get)
+
+    with caplog.at_level(logging.WARNING, logger=multi_scraper.log.name):
+        intel = await multi_scraper.gather_all_sources(
+            ["https://vault.internal/", "https://nosuchhost.example/"]
+        )
+
+    reports = intel["debug"]["source_reports"]
+    assert [r["error"] for r in reports] == ["unavailable", "unavailable"]
+    assert [r["status"] for r in reports] == ["failed", "failed"]
+    # Nothing anywhere in what the caller receives separates the two.
+    visible = json.dumps(intel["debug"])
+    assert "host_not_public" not in visible
+    assert "dns_failed" not in visible
+    assert "10.0.0.5" not in visible
+
+    # The log is where the difference is the point.
+    logged = " ".join(r.getMessage() for r in caplog.records)
+    assert "host_not_public" in logged
+    assert "dns_failed" in logged
+
+
+async def test_a_source_that_works_is_still_reported_as_ok(monkeypatch):
+    """The companion: `status` is not collapsed, only the reason is.
+
+    Whether a source failed is not a secret. Why it failed is.
+    """
+    from api.core.safe_fetch import Fetched
+
+    async def fake_safe_get(url, **kwargs):
+        return Fetched(200, "<html><title>Afkar</title><body>hello</body></html>", url)
+
+    monkeypatch.setattr(multi_scraper, "safe_get", fake_safe_get)
+    monkeypatch.setattr(multi_scraper, "search_business", _no_search)
+
+    intel = await multi_scraper.gather_all_sources(["https://afkar.example/"])
+
+    report = intel["debug"]["source_reports"][0]
+    assert report["status"] == "ok"
+    assert report["error"] == ""
+
+
+async def _no_search(*args, **kwargs):
+    return ""
