@@ -52,6 +52,8 @@ import ipaddress
 import json
 import logging
 import socket
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlparse, urlunparse
 
@@ -70,6 +72,46 @@ MAX_BYTES = 2 * 1024 * 1024
 """
 
 DEFAULT_TIMEOUT = 15.0
+"""ميزانية الجلب **كلّه**، مش لكل عملية.
+
+مقيس على النسخة اللي قبل: `timeout` كان بينروح لـ`httpx.AsyncClient` وهي
+بتطبّقه **لكل عملية**. سيرفر بينقّط بايت كل 0.6 ثانية حجز `safe_get(timeout=2.0)`
+لـ**59.8 ثانية** وبعدها رجّع 200 — كل قراءة لحالها تحت السقف، والمجموع بلا سقف.
+وعلى 15.0 الحقيقية، بايت كل 14 ثانية بيحجز سوكت ومعالج طلب وبَفَر بلا نهاية،
+وسقف الميغتين ما بينفع لأنّ المهاجم بيضلّ تحته. واضربه بأربع قفزات، وبعشر
+روابط متوازية، وبمدخل روابطه نصّ كتبه غريب.
+
+فصار السقف واحد على كل شي: الحلّ، وكل قفزة، والقراءة. اللي المنادي بيطلبه هو
+اللي بياخده.
+"""
+
+_DNS_WORKERS = 4
+"""خيوط الحلّ. قليلة عن قصد — شوف `_dns_executor`."""
+
+_dns_executor: ThreadPoolExecutor | None = None
+_dns_executor_lock = threading.Lock()
+
+
+def dns_executor() -> ThreadPoolExecutor:
+    """بركة خيوط **ملك هالملف** للحلّ، محدودة وبتنبني مرّة.
+
+    كانت `asyncio.to_thread`، يعني الـ`ThreadPoolExecutor` الافتراضي للّوب —
+    وهو مشترك. مقيس: ٦٠ طلب حلّ بيتعلّقوا عبّوا العشرين خيط وجوّعوا
+    `asyncio.to_thread` ما إلها علاقة **أكتر من ٣ ثواني**. وعلى نفس البركة
+    الافتراضية شغّالين `ai_client` و`llm_client` و`media` و`video_montage`.
+
+    وهاد كان **انحداراً جابه هالفرع**: قبله httpx كانت بتحلّ عبر محدّد خيوط
+    anyio الخاص، فما كان في وصل بين الاتنين. البركة المحدودة هون بترجّع الوصل
+    لصفر: سكرابر بيتعلّق بيجوّع سكرابر، وبس.
+    """
+    global _dns_executor
+    if _dns_executor is None:
+        with _dns_executor_lock:
+            if _dns_executor is None:
+                _dns_executor = ThreadPoolExecutor(
+                    max_workers=_DNS_WORKERS, thread_name_prefix="safe-fetch-dns"
+                )
+    return _dns_executor
 
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
 
@@ -200,9 +242,11 @@ async def resolve_vetted(host: str, port: int) -> str:
     عنوان واحد ساقط بيسقّط الرابط كلّه (ضمانة ٢). ولو المضيف أصلاً عنوان
     رقمي، `getaddrinfo` بترجّعه كما هو فنفس الحكم بينطبق.
     """
+    loop = asyncio.get_running_loop()
     try:
-        infos = await asyncio.to_thread(
-            socket.getaddrinfo, host, port, 0, socket.SOCK_STREAM
+        # على بركة هالملف، مش الافتراضية: حلّ بيتعلّق ما بيجوّع مسار الـAI.
+        infos = await loop.run_in_executor(
+            dns_executor(), socket.getaddrinfo, host, port, 0, socket.SOCK_STREAM
         )
     except OSError as err:
         raise UnsafeUrl("dns_failed", f"{host}: {err}") from err
@@ -252,11 +296,43 @@ async def safe_get(
 ) -> Fetched:
     """جلب رابط من برّا، بالضمانات الأربعة فوق. بيرمي `UnsafeUrl`.
 
+    `timeout` ميزانية **المجموع** (شوف `DEFAULT_TIMEOUT`): الحلّ والقفزات
+    والقراءة كلهن جوّا سقف واحد، وانتهاؤه `UnsafeUrl("timeout")` — مش
+    `TimeoutError` بتطلع للمنادي، لأنّ كل محلّات النداء بتلقط `UnsafeUrl`.
+
     `transport` للفحوص وبس — بالإنتاج بينضلّ `None` فـhttpx بتبني الافتراضي.
     """
+    try:
+        async with asyncio.timeout(timeout):
+            return await _fetch(
+                url,
+                headers=headers,
+                timeout=timeout,
+                max_bytes=max_bytes,
+                transport=transport,
+            )
+    except TimeoutError as err:
+        # المضيف باللوغ: المنادي بياخد الكود وبس.
+        log.warning("[safe_fetch] %s ran out of its %.1fs budget", url, timeout)
+        raise UnsafeUrl("timeout", f"{url} > {timeout}s") from err
+
+
+async def _fetch(
+    url: str,
+    *,
+    headers: dict[str, str] | None,
+    timeout: float,
+    max_bytes: int,
+    transport: httpx.AsyncBaseTransport | None,
+) -> Fetched:
+    """جسم `safe_get`، جوّا ميزانية المجموع اللي بتلفّه."""
     current = url
     # `verify` مكتوب صريح مع إنه الافتراضي: كان `False` بهالمسار، فتركه
     # ضمنياً بيخلّي القارئ الجاي ما يعرف إنّ هاد قرار.
+    #
+    # و`timeout` هون سقف **لكل عملية** — وهو مش الضمانة، الضمانة هي ميزانية
+    # المجموع اللي لافّة الدالة كلها. بيضلّ مفيد لأنه بيقطع عملية واحدة
+    # معلّقة بوقتها بدل ما تاكل الميزانية كلها وما يوصل دور القفزة الجاي.
     async with httpx.AsyncClient(
         timeout=timeout,
         follow_redirects=False,

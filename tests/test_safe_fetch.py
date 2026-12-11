@@ -5,8 +5,12 @@ with `follow_redirects=True` and `verify=False`, and the fetched text came
 back to the caller through an AI prompt — so an internal address was both
 reachable and readable.
 """
+import asyncio
 import ipaddress
 import socket
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
@@ -212,6 +216,44 @@ async def test_dns_failure_is_its_own_code(monkeypatch):
     with pytest.raises(UnsafeUrl) as err:
         await resolve_vetted("afkar.example", 443)
     assert err.value.code == "dns_failed"
+
+
+async def test_resolution_runs_on_this_modules_own_executor(monkeypatch):
+    """DNS must not share the thread pool the LLM calls use.
+
+    `asyncio.to_thread` puts the lookup on the event loop's *default*
+    executor — the same 20 workers `ai_client`, `llm_client`, `media` and
+    `video_montage` run their blocking work on, so stalling lookups from
+    stranger-supplied URLs starve the AI path. This asserts the wiring, not
+    wall-clock starvation: the resolving thread belongs to this module's
+    own pool, and the default executor is never brought into existence.
+    """
+    import api.core.safe_fetch as safe_fetch_module
+
+    resolving_threads: list[threading.Thread] = []
+
+    def getaddrinfo(host, port, *args, **kwargs):
+        resolving_threads.append(threading.current_thread())
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    loop = asyncio.get_running_loop()
+    assert getattr(loop, "_default_executor", None) is None
+
+    assert await resolve_vetted("afkar.example", 443) == "93.184.216.34"
+
+    executor = safe_fetch_module.dns_executor()
+    assert isinstance(executor, ThreadPoolExecutor)
+    assert executor._max_workers <= 8  # bounded, and small
+    assert resolving_threads[0].name.startswith("safe-fetch-dns")
+    # `to_thread` would have created this on first use.
+    assert getattr(loop, "_default_executor", None) is None
+
+
+async def test_the_resolver_pool_is_built_once(monkeypatch):
+    import api.core.safe_fetch as safe_fetch_module
+
+    assert safe_fetch_module.dns_executor() is safe_fetch_module.dns_executor()
 
 
 async def test_the_refusal_does_not_hand_the_caller_the_address(monkeypatch):
@@ -600,5 +642,87 @@ async def test_the_same_body_under_the_cap_comes_back_over_a_real_socket(monkeyp
         out = await safe_get(f"http://127.0.0.1:{port}/", max_bytes=1_000_000)
         assert out.status_code == 200
         assert len(out.text) == 50_000
+    finally:
+        stop()
+
+
+# ── the total time budget ──────────────────────────────────────────────────
+
+
+def _dribbling_server(byte_count: int, gap: float):
+    """A real socket that answers 200 and then dribbles one byte per `gap`.
+
+    Every single read lands well inside any per-operation timeout; it is
+    only the sum that is abusive. Returns (port, stop).
+    """
+    import threading as _threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(byte_count))
+            self.end_headers()
+            for _ in range(byte_count):
+                try:
+                    self.wfile.write(b"x")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ValueError):
+                    return
+                time.sleep(gap)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    _threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def stop():
+        server.shutdown()
+        server.server_close()
+
+    return server.server_address[1], stop
+
+
+async def test_a_dribbling_server_cannot_hold_us_past_the_budget(monkeypatch):
+    """`timeout` is the budget for the whole fetch, not for each read.
+
+    Handing the timeout to `httpx.AsyncClient` applies it per operation, so
+    a server sending one byte per 0.6 s held a `safe_get(timeout=2.0)` for
+    59.8 s and then returned 200 — every read inside the limit, the sum
+    unbounded. At the real 15 s default that is a socket, a request handler
+    and a buffer held indefinitely, and the size cap cannot help because
+    the attacker simply stays under it.
+
+    The server below would take about 7.5 s to finish. The call must give
+    up at its 1 s budget instead.
+    """
+    import api.core.safe_fetch as safe_fetch_module
+
+    port, stop = _dribbling_server(byte_count=25, gap=0.3)
+    try:
+        monkeypatch.setattr(safe_fetch_module, "is_reachable", lambda ip: True)
+        started = time.monotonic()
+        with pytest.raises(UnsafeUrl) as err:
+            await safe_get(f"http://127.0.0.1:{port}/", timeout=1.0)
+        elapsed = time.monotonic() - started
+
+        assert err.value.code == "timeout"
+        assert elapsed < 3.0, f"budget was 1.0s, call took {elapsed:.1f}s"
+    finally:
+        stop()
+
+
+async def test_a_fetch_inside_the_budget_is_untouched(monkeypatch):
+    """The companion: the budget is why the test above fails, not the socket."""
+    import api.core.safe_fetch as safe_fetch_module
+
+    port, stop = _dribbling_server(byte_count=3, gap=0.05)
+    try:
+        monkeypatch.setattr(safe_fetch_module, "is_reachable", lambda ip: True)
+        out = await safe_get(f"http://127.0.0.1:{port}/", timeout=2.0)
+        assert out.status_code == 200
+        assert out.text == "xxx"
     finally:
         stop()
